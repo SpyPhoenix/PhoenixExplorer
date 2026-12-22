@@ -54,6 +54,7 @@ cd PhoenixExplorer
 ./install.sh
 ```
 
+(You can delete the github-repository folder if you want)
 This builds the app and installs it for your user only, so it doesn't need `sudo`. It puts the binary in `~/.local/bin`, the icon in `~/.local/share/icons`, and adds Phoenix Explorer to your app menu.
 
 Make sure `~/.local/bin` is in your `PATH`, then open Phoenix Explorer from your app menu or run:
