@@ -25,7 +25,54 @@ The file explorer comes with a built in Image viewer and an audio/video player b
 The project is licensed under the GPL Licesne.
 
 ---
+### Installation
 
-###  Installation
+Phoenix Explorer is built from source for now. You need Rust 1.80 or newer (use [rustup](https://rustup.rs) if your distro's version is older), GStreamer for the video and audio player, and ffmpeg for video thumbnails.
 
-soon
+**1. Install the dependencies**
+
+Arch Linux:
+
+```sh
+sudo pacman -S --needed rust gstreamer gst-plugins-base gst-plugins-good gst-libav ffmpeg
+```
+
+Debian / Ubuntu:
+
+```sh
+sudo apt install cargo pkg-config libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-good gstreamer1.0-libav ffmpeg libglib2.0-bin
+```
+
+Other distros: install Rust, the GStreamer development files with the base, good and libav plugins, and ffmpeg.
+
+**2. Build and install**
+
+```sh
+git clone https://github.com/SpyPhoenix/PhoenixExplorer.git
+cd PhoenixExplorer
+./install.sh
+```
+
+This builds the app and installs it for your user only, so it doesn't need `sudo`. It puts the binary in `~/.local/bin`, the icon in `~/.local/share/icons`, and adds Phoenix Explorer to your app menu.
+
+Make sure `~/.local/bin` is in your `PATH`, then open Phoenix Explorer from your app menu or run:
+
+```sh
+phoenix-explorer
+```
+
+**Updating**
+
+```sh
+git pull
+./install.sh
+```
+
+**Uninstalling**
+
+```sh
+rm ~/.local/bin/phoenix-explorer \
+   ~/.local/share/applications/phoenix-explorer.desktop \
+   ~/.local/share/icons/hicolor/512x512/apps/phoenix-explorer.png
+```
