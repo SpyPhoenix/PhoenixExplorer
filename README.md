@@ -20,6 +20,8 @@ Phoenix Explorer is a file explorer written in Rust, and is built for Linux, dev
 It's designed to be a fast, lightweight, and easy-to-use file explorer, and it contains a built in image-viewer and video/audio player.
 There will never be ADs, paid features, etc. inside of Phoenix Explorer, and this project will remain FOSS (Free and Open Source Software) forever.
 
+The file explorer comes with a built in Image viewer and an audio/video player built in Rust as well.
+
 The project is licensed under the GPL Licesne.
 
 ---
