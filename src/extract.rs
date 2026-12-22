@@ -1,0 +1,71 @@
+use std::{ffi::OsString, fs, io::Write, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::{Command, Stdio}};
+
+const ARCHIVES: [&str; 17] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".tar.lzma", ".tar.lz", ".tar", ".tgz", ".tbz2", ".txz", ".tzst", ".zip", ".7z", ".rar", ".iso", ".cpio"];
+const SINGLE: [(&str, &str); 4] = [(".gz", "gzip"), (".bz2", "bzip2"), (".xz", "xz"), (".zst", "zstd")];
+
+fn text(e: std::io::Error) -> String { e.to_string() }
+
+pub fn stem(p: &Path) -> Option<String> {
+    let name = p.file_name()?.to_string_lossy();
+    let low = name.to_ascii_lowercase();
+    let end = ARCHIVES.iter().chain(SINGLE.iter().map(|(e, _)| e)).find(|e| low.ends_with(**e))?;
+    let stem = &name[..name.len() - end.len()];
+    (!matches!(stem, "" | "." | "..")).then(|| stem.to_string())
+}
+
+fn unpack(archive: &Path, into: &Path, stem: &str) -> Result<(), String> {
+    let low = archive.to_string_lossy().to_ascii_lowercase();
+    let single = SINGLE.iter().find(|(e, _)| low.ends_with(e) && !ARCHIVES.iter().any(|a| low.ends_with(a)));
+    let out = match single {
+        Some((_, tool)) => Command::new(tool).arg("-dc").arg("--").arg(archive).stdin(Stdio::null()).stdout(fs::File::create(into.join(stem)).map_err(text)?).output(),
+        None => Command::new("setsid").args(["-w", "bsdtar", "-xf"]).arg(archive).arg("-C").arg(into).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).output(),
+    }.map_err(text)?;
+    if out.status.success() { return Ok(()); }
+    let why = String::from_utf8_lossy(&out.stderr);
+    Err(if why.contains("assphrase") || why.contains("ncrypted") { "That archive is password-protected, which Phoenix can't open yet.".into() } else { format!("Couldn't extract: {}", why.trim()) })
+}
+
+fn free(dir: &Path, name: &Path, folder: bool) -> PathBuf {
+    let (mut to, mut n) = (dir.join(name), 2);
+    while to.symlink_metadata().is_ok() {
+        let (stem, ext) = match (folder, name.file_stem(), name.extension()) { (false, Some(s), Some(e)) => (s, Some(e)), _ => (name.as_os_str(), None) };
+        let mut next = stem.to_os_string();
+        next.push(format!(" {n}"));
+        if let Some(e) = ext { next.push("."); next.push(e); }
+        (to, n) = (dir.join(next), n + 1);
+    }
+    to
+}
+
+fn settle(temp: &Path, into: &Path, stem: &str) -> Result<PathBuf, String> {
+    let mut found = fs::read_dir(temp).map_err(text)?.flatten();
+    let first = found.next().ok_or("That archive is empty.")?;
+    let (from, name) = if found.next().is_none() { (first.path(), first.file_name()) } else { (temp.to_path_buf(), stem.into()) };
+    let to = free(into, Path::new(&name), from.is_dir());
+    fs::rename(from, &to).map_err(text)?;
+    Ok(to)
+}
+
+fn run(archive: &Path, into: &Path) -> Result<PathBuf, String> {
+    let stem = stem(archive).ok_or("That isn't an archive Phoenix can open.")?;
+    fs::create_dir_all(into).map_err(text)?;
+    let temp = into.join(format!(".phoenix-extract-{}", std::process::id()));
+    fs::create_dir(&temp).map_err(text)?;
+    let done = unpack(archive, &temp, &stem).and_then(|()| settle(&temp, into, &stem));
+    let _ = fs::remove_dir_all(&temp);
+    done
+}
+
+pub fn cli(mut args: impl Iterator<Item = OsString>) -> ! {
+    let mut next = || PathBuf::from(args.next().unwrap_or_default());
+    let (archive, into) = (next(), next());
+    match run(&archive, &into) {
+        Ok(p) => { let _ = std::io::stdout().write_all(p.as_os_str().as_bytes()); std::process::exit(0) }
+        Err(e) => { eprintln!("{e}"); std::process::exit(1) }
+    }
+}
+
+pub fn spawn(archive: &Path, into: &Path) -> Result<PathBuf, String> {
+    let out = std::env::current_exe().and_then(|x| Command::new(x).arg("--extract").arg(archive).arg(into).output()).map_err(text)?;
+    if out.status.success() { Ok(OsString::from_vec(out.stdout).into()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
+}
