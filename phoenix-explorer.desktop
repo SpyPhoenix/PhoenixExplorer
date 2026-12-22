@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Phoenix Explorer
+GenericName=File Manager
+Comment=A modern file explorer for Linux
+Exec=phoenix-explorer %f
+Icon=phoenix-explorer
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;browse;
+StartupWMClass=phoenix-explorer
