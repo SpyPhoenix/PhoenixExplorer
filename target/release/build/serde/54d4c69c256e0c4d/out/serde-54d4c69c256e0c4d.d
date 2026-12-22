@@ -1,0 +1,14 @@
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/54d4c69c256e0c4d/out/serde-54d4c69c256e0c4d.d: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/74efd04769b5e035/out/private.rs
+
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/54d4c69c256e0c4d/out/libserde-54d4c69c256e0c4d.rlib: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/74efd04769b5e035/out/private.rs
+
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/54d4c69c256e0c4d/out/libserde-54d4c69c256e0c4d.rmeta: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/74efd04769b5e035/out/private.rs
+
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/lib.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/integer128.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/mod.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/de.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/serde-1.0.230/src/private/ser.rs:
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/74efd04769b5e035/out/private.rs:
+
+# env-dep:OUT_DIR=/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/serde/74efd04769b5e035/out

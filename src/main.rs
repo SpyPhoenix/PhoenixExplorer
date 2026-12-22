@@ -1,6 +1,9 @@
 mod sys;
 mod viewer;
 mod player;
+mod picker;
+mod extract;
+mod portal;
 use eframe::egui::{self, vec2, Color32, RichText};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, mpsc, Arc}, time::Instant};
 
@@ -9,22 +12,24 @@ static ANIM: AtomicBool = AtomicBool::new(true);
 const ACCENTS: [(&str, [u8; 3]); 6] = [("Blue", [0x59, 0x97, 0xff]), ("Violet", [0x9b, 0x7b, 0xff]), ("Green", [0x4c, 0xc2, 0x8a]), ("Orange", [0xff, 0x9a, 0x4a]), ("Pink", [0xff, 0x6e, 0xb0]), ("Red", [0xff, 0x5f, 0x6a])];
 fn blue() -> Color32 { let c = ACCENTS[ACCENT_ID.load(Relaxed).min(5)].1; Color32::from_rgb(c[0], c[1], c[2]) }
 fn deep() -> Color32 { let [r, g, b, _] = blue().to_array(); Color32::from_rgb((r as f32 * 0.68) as u8, (g as f32 * 0.68) as u8, (b as f32 * 0.68) as u8) }
+/// Animation length, or 0 when animations are switched off.
 fn anim(x: f32) -> f32 { if ANIM.load(Relaxed) { x } else { 0.0 } }
 const LOGO: &[u8] = include_bytes!("../assets/PhoenixExplorerLogo.png");
 const MAC: &[u8] = include_bytes!("../assets/PhoenixExplorerMac.png");
 
-enum Act { Go(PathBuf), Back, Open(PathBuf), NewTab, CloseTab(usize), Reload, Run(&'static str, Vec<String>), Ask(Ask, PathBuf, String), Unpin(usize), Switch(usize), Select(PathBuf), Deselect }
+enum Act { Go(PathBuf), Back, Forward, Accept, Open(PathBuf), NewTab, CloseTab(usize), Reload, Run(&'static str, Vec<String>), Ask(Ask, PathBuf, String), Unpin(usize), Switch(usize), Select(PathBuf, egui::Modifiers), Deselect, Extract(Vec<PathBuf>, PathBuf) }
 #[derive(Clone, Copy, PartialEq)]
-enum Ask { Rename, Move, Copy, With, Shortcut, Folder, File }
+enum Ask { Rename, Move, Copy, With, Shortcut, Folder, File, Extract }
 
 struct Item { path: PathBuf, name: String, dir: bool, size: u64, modified: std::time::SystemTime }
 #[derive(Clone)]
 struct Toast { icon: &'static str, body: String, undo: Option<(usize, String, PathBuf)>, at: Instant }
 struct App {
-    tabs: Vec<(PathBuf, Vec<PathBuf>)>, tab: usize, items: Vec<Item>,
+    jobs: (mpsc::Sender<Result<PathBuf, String>>, mpsc::Receiver<Result<PathBuf, String>>), extracting: usize,
+    tabs: Vec<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)>, pick: Option<picker::Pick>, tab: usize, items: Vec<Item>,
     search: String, status: String, hidden: bool, list: bool, zoom: f32, mac: bool, settings: bool,
     shortcuts: Vec<(String, PathBuf)>, confirm: Option<usize>, toast: Option<Toast>,
-    sel: Option<PathBuf>, scroll_top: bool, sort: u8, desc: bool, folders_first: bool, previews: bool, single: bool, animations: bool, modal_t: f64, nav_at: f64, dialog: Option<(Ask, PathBuf, String, String)>,
+    sel: Vec<PathBuf>, reveal_frames: u8, scroll_top: bool, sort: u8, desc: bool, folders_first: bool, previews: bool, single: bool, animations: bool, modal_t: f64, nav_at: f64, dialog: Option<(Ask, PathBuf, String, String)>,
     drives: Vec<sys::Drive>, usb: Vec<String>, polled: Instant,
     thumbs: HashMap<PathBuf, Option<egui::TextureHandle>>,
     req: mpsc::Sender<PathBuf>, res: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
@@ -48,6 +53,7 @@ fn svg_bytes(k: &str) -> &'static [u8] {
     macro_rules! icons { ($($n:literal)*) => { match k { $($n => include_bytes!(concat!("../assets/icons/", $n, ".svg")).as_slice(),)* _ => include_bytes!("../assets/icons/file.svg").as_slice() } } }
     icons!("folder" "folder-documents" "folder-downloads" "folder-music" "folder-pictures" "folder-videos" "zip" "tar" "audio" "video" "image" "code" "pdf" "disc" "home" "documents" "downloads" "music" "pictures" "videos" "trash" "plus" "search" "copy" "drive" "usb" "settings" "pin" "left" "right" "minus" "fit" "rotate-left" "rotate-right" "close" "play" "pause" "prev" "next" "rewind" "forward" "volume" "mute" "loop")
 }
+/// egui caches an SVG at the first size it sees, so icons are drawn here at their exact pixel size instead.
 fn raster(ctx: &egui::Context, name: &str, px: u32) -> egui::TextureHandle {
     use resvg::{tiny_skia, usvg};
     type Cache = Arc<std::sync::Mutex<HashMap<(String, u32), egui::TextureHandle>>>;
@@ -65,6 +71,7 @@ fn raster(ctx: &egui::Context, name: &str, px: u32) -> egui::TextureHandle {
 const MUTED: Color32 = Color32::from_rgb(0x9a, 0xa0, 0xad);
 const SIDE: Color32 = Color32::from_rgb(0x15, 0x16, 0x1a);
 const RAISED: Color32 = Color32::from_rgb(0x26, 0x28, 0x2e);
+/// Aligns a rect to whole physical pixels so images stay sharp.
 fn snap(ui: &egui::Ui, r: egui::Rect) -> egui::Rect {
     let p = ui.ctx().pixels_per_point();
     let q = |v: f32| (v * p).round() / p;
@@ -76,6 +83,7 @@ fn icon(ui: &mut egui::Ui, name: &str, center: egui::Pos2, size: f32, tint: Colo
     egui::Image::new(&tex).tint(tint).paint_at(ui, r);
 }
 fn row(ui: &mut egui::Ui, ic: &str, label: &str, on: bool) -> egui::Response { row_ex(ui, ic, label, on, false).0 }
+/// Sidebar row. With `closable` it ends in an X, and the bool says the X was clicked.
 fn row_ex(ui: &mut egui::Ui, ic: &str, label: &str, on: bool, closable: bool) -> (egui::Response, bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 38.0), egui::Sense::click());
     let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), anim(0.12));
@@ -96,6 +104,7 @@ fn row_ex(ui: &mut egui::Ui, ic: &str, label: &str, on: bool, closable: bool) ->
     }
     (resp, hit)
 }
+/// Centred card over a dimmed window. Returns true on Esc or a click outside.
 fn modal(ctx: &egui::Context, since: f64, id: &str, add: impl FnOnce(&mut egui::Ui)) -> bool {
     let screen = ctx.screen_rect();
     let t = if anim(1.0) > 0.0 { (((ctx.input(|i| i.time) - since) / 0.18) as f32).clamp(0.0, 1.0) } else { 1.0 };
@@ -137,6 +146,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool, name: &str, hint: &str) -> bool {
     p.circle_filled(egui::pos2(track.left() + 12.0 + 18.0 * t, track.center().y), 9.0, Color32::WHITE);
     resp.clicked()
 }
+/// Shortens a name to fit, keeping the extension: "very long na….png".
 fn fit(ui: &egui::Ui, name: &str, font: egui::FontId, width: f32, rows: usize) -> String {
     let fits = |t: &str| {
         let mut j = egui::text::LayoutJob::simple(t.into(), font.clone(), Color32::WHITE, width);
@@ -179,6 +189,7 @@ fn thumb(p: &Path) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied([t.width() as usize, t.height() as usize], &t))
 }
 fn icon_data(mac: bool) -> Arc<egui::IconData> { Arc::new(eframe::icon_data::from_png_bytes(if mac { MAC } else { LOGO }).unwrap()) }
+fn trash(paths: &[PathBuf]) -> Vec<String> { ["trash".into(), "--".into()].into_iter().chain(paths.iter().map(|p| s(p))).collect() }
 fn config() -> PathBuf { sys::home().join(".config/phoenix-explorer/config") }
 fn s(p: &Path) -> String { p.to_string_lossy().into_owned() }
 
@@ -188,8 +199,8 @@ impl App {
         let (tx, res) = mpsc::channel();
         let c = ctx.clone();
         std::thread::spawn(move || for p in rx { let t = thumb(&p); let _ = tx.send((p, t)); c.request_repaint(); });
-        let mut a = App { tabs: vec![(start, vec![])], tab: 0, items: vec![], search: String::new(), status: String::new(),
-            hidden: false, list: false, zoom: 1.0, mac: false, settings: false, shortcuts: vec![], confirm: None, toast: None, sel: None, scroll_top: false, sort: 0, desc: false, folders_first: true, previews: true, single: false, animations: true, modal_t: -1.0, nav_at: -1.0, dialog: None,
+        let mut a = App { jobs: mpsc::channel(), extracting: 0, tabs: vec![(start, vec![], vec![])], pick: None, tab: 0, items: vec![], search: String::new(), status: String::new(),
+            hidden: false, list: false, zoom: 1.0, mac: false, settings: false, shortcuts: vec![], confirm: None, toast: None, sel: vec![], reveal_frames: 0, scroll_top: false, sort: 0, desc: false, folders_first: true, previews: true, single: false, animations: true, modal_t: -1.0, nav_at: -1.0, dialog: None,
             drives: sys::drives(), usb: sys::usb(), polled: Instant::now(), thumbs: HashMap::new(), req, res };
         for l in fs::read_to_string(config()).unwrap_or_default().lines() {
             let f: Vec<&str> = l.split('\t').collect();
@@ -219,14 +230,34 @@ impl App {
             } }
             Err(e) => self.status = format!("Can't open this folder: {e}"),
         }
+        if let Some(p) = &self.pick { self.items.retain(|i| p.shows(&i.path, i.dir)); }
         let (sort, desc, first) = (self.sort, self.desc, self.folders_first);
+        let kind_of = |i: &Item| if i.dir { String::new() } else { i.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
         self.items.sort_by(|a, b| {
-            let o = match sort { 1 => a.size.cmp(&b.size), 2 => a.modified.cmp(&b.modified), _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()) };
-            let o = if desc { o.reverse() } else { o };
+            let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
+            // A folder's own size says nothing about its contents, so folders stay in name order by size.
+            let o = match sort { 1 if !(a.dir && b.dir) => a.size.cmp(&b.size), 2 => a.modified.cmp(&b.modified), 3 => kind_of(a).cmp(&kind_of(b)), _ => by_name() };
+            let o = if desc { o.reverse() } else { o }.then_with(by_name);
             if first { b.dir.cmp(&a.dir).then(o) } else { o }
         });
-        self.sel = self.sel.take().filter(|p| self.items.iter().any(|i| &i.path == p));
+        let items = &self.items;
+        self.sel.retain(|p| items.iter().any(|i| &i.path == p));
     }
+    /// Selects these files in the current folder and scrolls to them.
+    fn reveal(&mut self, files: &[PathBuf]) {
+        if files.is_empty() { return; }
+        let here = self.path();
+        self.sel = files.iter().filter_map(|f| Some(here.join(f.file_name()?))).collect();
+        self.hidden |= files.iter().any(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+        self.reveal_frames = 3; // the window may still be resizing on the first frame
+    }
+    /// The names on screen, in order.
+    fn visible(&self) -> Vec<PathBuf> {
+        let q = self.search.to_lowercase();
+        self.items.iter().filter(|i| (self.hidden || !i.name.starts_with('.')) && i.name.to_lowercase().contains(&q)).map(|i| i.path.clone()).collect()
+    }
+    /// What a file action applies to: the whole selection if `p` is part of it.
+    fn targets(&self, p: &Path) -> Vec<PathBuf> { if self.sel.iter().any(|x| x == p) { self.sel.clone() } else { vec![p.into()] } }
     fn run(&mut self, cmd: &str, args: &[String]) {
         match Command::new(cmd).args(args).output() {
             Ok(o) if o.status.success() => self.reload(),
@@ -234,23 +265,43 @@ impl App {
             Err(e) => self.status = format!("{cmd}: {e}"),
         }
     }
+    fn notify(&mut self, body: String) { self.toast = Some(Toast { icon: "folder", body, undo: None, at: Instant::now() }); }
+    /// Unpacks off the UI thread; `update` picks up the results.
+    fn extract(&mut self, archives: Vec<PathBuf>, into: PathBuf) {
+        self.status.clear();
+        self.extracting += archives.len();
+        self.notify("Extracting…".into());
+        let done = self.jobs.0.clone();
+        std::thread::spawn(move || for a in archives { let _ = done.send(extract::spawn(&a, &into)); });
+    }
     fn act(&mut self, a: Act) {
+        // Clicking the folder you're already in just scrolls back to the top.
         if let Act::Go(p) = &a { if *p == self.path() { self.scroll_top = true; return; } }
         self.scroll_top = false;
-        if matches!(a, Act::Go(_) | Act::Back | Act::Switch(_) | Act::NewTab | Act::CloseTab(_)) { self.nav_at = -1.0; }
+        if matches!(a, Act::Go(_) | Act::Back | Act::Forward | Act::Switch(_) | Act::NewTab | Act::CloseTab(_)) { self.nav_at = -1.0; }
         match a {
-            Act::Go(p) => { if p != self.path() { let old = self.path(); self.tabs[self.tab].1.push(old); self.tabs[self.tab].0 = p; self.search.clear(); } self.reload(); }
-            Act::Back => if let Some(p) = self.tabs[self.tab].1.pop() { self.tabs[self.tab].0 = p; self.reload(); },
-            Act::Open(p) => if p.is_dir() { self.act(Act::Go(p)) } else if matches!(kind(&p), "image" | "video" | "audio") {
+            Act::Go(p) => { if p != self.path() { let old = self.path(); let t = &mut self.tabs[self.tab]; t.1.push(old); t.2.clear(); t.0 = p; self.search.clear(); } self.reload(); }
+            Act::Back => if let Some(p) = self.tabs[self.tab].1.pop() { let t = &mut self.tabs[self.tab]; t.2.push(std::mem::replace(&mut t.0, p)); self.search.clear(); self.reload(); },
+            Act::Forward => if let Some(p) = self.tabs[self.tab].2.pop() { let t = &mut self.tabs[self.tab]; t.1.push(std::mem::replace(&mut t.0, p)); self.search.clear(); self.reload(); },
+            Act::Accept => { let here = self.path(); if let Some(d) = self.pick.as_mut().and_then(|p| p.accept(&self.sel, &here)) { self.act(Act::Go(d)) } }
+            Act::Open(p) => if p.is_dir() { self.act(Act::Go(p)) } else if let Some(pick) = &mut self.pick {
+                if !self.sel.contains(&p) { pick.clicked(&p); self.sel = vec![p]; }
+                self.act(Act::Accept)
+            } else if matches!(kind(&p), "image" | "video" | "audio") {
                 let flag = if kind(&p) == "image" { "--view" } else { "--play" };
                 if let Err(e) = std::env::current_exe().and_then(|x| Command::new(x).arg(flag).arg(&p).spawn()) { self.status = e.to_string() }
             } else if let Err(e) = Command::new("xdg-open").arg(p).spawn() { self.status = e.to_string() },
             Act::Switch(i) => { self.tab = i; self.reload(); }
-            Act::NewTab => { self.tabs.push((sys::home(), vec![])); self.tab = self.tabs.len() - 1; self.reload(); }
+            Act::NewTab => { self.tabs.push((sys::home(), vec![], vec![])); self.tab = self.tabs.len() - 1; self.reload(); }
             Act::CloseTab(i) => if self.tabs.len() > 1 { self.tabs.remove(i); if self.tab >= i { self.tab = self.tab.saturating_sub(1); } self.reload(); }
             Act::Reload => self.reload(),
-            Act::Select(p) => self.sel = Some(p),
-            Act::Deselect => self.sel = None,
+            Act::Select(p, m) => {
+                let order = self.visible();
+                if self.pick.as_ref().map_or(true, |k| k.multiple) { picker::select(&mut self.sel, &p, m, &order) } else { self.sel = vec![p.clone()] }
+                if let Some(k) = &mut self.pick { k.clicked(&p); }
+            }
+            Act::Deselect => self.sel.clear(),
+            Act::Extract(files, into) => self.extract(files, into),
             Act::Run(c, args) => self.run(c, &args),
             Act::Ask(k, p, text) => self.dialog = Some((k, p, text, String::new())),
             Act::Unpin(i) => self.confirm = Some(i),
@@ -260,8 +311,14 @@ impl App {
         let full = |t: &str| match t.strip_prefix("~/") { Some(r) => sys::home().join(r), None => self.path().join(t) };
         match k {
             Ask::Rename => { let to = p.with_file_name(&a); if to.exists() { self.status = "That name is already taken.".into() } else { self.run("mv", &["-n".into(), "--".into(), s(&p), s(&to)]) } }
-            Ask::Move => { let to = s(&full(&a)); self.run("mv", &["-n".into(), "--".into(), s(&p), to]) }
-            Ask::Copy => { let to = s(&full(&a)); self.run("cp", &["-rn".into(), "--".into(), s(&p), to]) }
+            Ask::Move | Ask::Copy => {
+                let (cmd, flag) = if k == Ask::Move { ("mv", "-n") } else { ("cp", "-rn") };
+                let mut args: Vec<String> = vec![flag.into(), "--".into()];
+                args.extend(self.targets(&p).iter().map(|p| s(p)));
+                args.push(s(&full(&a)));
+                self.run(cmd, &args)
+            }
+            Ask::Extract => { let (files, to) = (self.targets(&p), full(&a)); self.extract(files, to) }
             Ask::With => if let Err(e) = Command::new(a.trim()).arg(p).spawn() { self.status = e.to_string() },
             Ask::Folder => { if let Err(e) = fs::create_dir(full(&a)) { self.status = e.to_string() } else { self.reload() } }
             Ask::File => { if let Err(e) = fs::OpenOptions::new().write(true).create_new(true).open(full(&a)) { self.status = e.to_string() } else { self.reload() } }
@@ -284,7 +341,7 @@ impl App {
         let k: String = if !dir { kind(&path).into() } else if here == sys::home() && ["documents", "downloads", "music", "pictures", "videos"].contains(&special.as_str()) { format!("folder-{special}") } else { "folder".into() };
         let (r, resp) = ui.allocate_exact_size(size, egui::Sense::click());
         let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.context_menu_opened(), anim(0.12));
-        if self.sel.as_ref() == Some(&path) { ui.painter().rect(r, 12.0, blue().gamma_multiply(0.2), egui::Stroke::new(1.5_f32, blue().gamma_multiply(0.8))); }
+        if self.sel.contains(&path) { ui.painter().rect(r, 12.0, blue().gamma_multiply(0.2), egui::Stroke::new(1.5_f32, blue().gamma_multiply(0.8))); }
         else if h > 0.0 { ui.painter().rect(r, 12.0, RAISED.gamma_multiply(h), egui::Stroke::new(1.0_f32, blue().gamma_multiply(0.35 * h))); }
         let pic = if self.list { egui::Rect::from_center_size(egui::pos2(r.left() + 28.0 * z, r.center().y), vec2(30.0, 30.0) * z) }
             else { egui::Rect::from_center_size(r.center_top() + vec2(0.0, 52.0 * z), vec2(72.0, 72.0) * z) };
@@ -307,24 +364,40 @@ impl App {
         let pos = if self.list { egui::pos2(pic.right() + 14.0, r.center().y - galley.size().y / 2.0) } else { egui::pos2(r.center().x, r.top() + 96.0 * z) };
         ui.painter().galley(pos, galley, color);
         if self.list && !dir { ui.painter().text(r.right_center() - vec2(16.0, 0.0), egui::Align2::RIGHT_CENTER, bytes(bytes_len), egui::FontId::proportional(12.5), MUTED); }
-        if resp.clicked() || resp.secondary_clicked() { out.push(Act::Select(path.clone())); }
-        if (resp.double_clicked() && !self.single) || (resp.clicked() && self.single) { out.push(Act::Open(path.clone())); }
+        let mods = ui.input(|i| i.modifiers);
+        if resp.clicked() { out.push(Act::Select(path.clone(), mods)); }
+        else if resp.secondary_clicked() && !self.sel.contains(&path) { out.push(Act::Select(path.clone(), Default::default())); }
+        if !(mods.command || mods.shift) && if self.single { resp.clicked() } else { resp.double_clicked() } { out.push(Act::Open(path.clone())); }
         resp.context_menu(|ui| {
             ui.set_min_width(180.0);
             let mut a = None;
-            if ui.button("Open").clicked() { a = Some(Act::Open(path.clone())); }
-            if ui.button("Open with…").clicked() { a = Some(Act::Ask(Ask::With, path.clone(), String::new())); }
-            ui.separator();
-            if ui.button("Rename").clicked() { a = Some(Act::Ask(Ask::Rename, path.clone(), name.clone())); }
+            let targets = self.targets(&path);
+            let many = targets.len() > 1;
+            if !many {
+                if ui.button("Open").clicked() { a = Some(Act::Open(path.clone())); }
+                if ui.button("Open with…").clicked() { a = Some(Act::Ask(Ask::With, path.clone(), String::new())); }
+                ui.separator();
+                if ui.button("Rename").clicked() { a = Some(Act::Ask(Ask::Rename, path.clone(), name.clone())); }
+            }
+            if targets.iter().all(|t| extract::stem(t).is_some() && t.is_file()) {
+                let label = if many { format!("Extract {} archives here", targets.len()) } else { "Extract here".into() };
+                if ui.button(label).clicked() { a = Some(Act::Extract(targets.clone(), here.clone())); }
+                if ui.button("Extract to…").clicked() { a = Some(Act::Ask(Ask::Extract, path.clone(), String::new())); }
+                ui.separator();
+            }
             if ui.button("Move to…").clicked() { a = Some(Act::Ask(Ask::Move, path.clone(), String::new())); }
             if ui.button("Copy to…").clicked() { a = Some(Act::Ask(Ask::Copy, path.clone(), String::new())); }
             if ui.button("Compress").clicked() {
-                let to = path.with_file_name(format!("{name}.tar.gz"));
+                let to = if many { here.join("Archive.tar.gz") } else { path.with_file_name(format!("{name}.tar.gz")) };
                 if to.exists() { self.status = "That archive already exists.".into(); ui.close_menu(); }
-                else { a = Some(Act::Run("tar", vec!["-czf".into(), s(&to), "-C".into(), s(&here), "--".into(), name.clone()])); }
+                else {
+                    let mut args = vec!["-czf".into(), s(&to), "-C".into(), s(&here), "--".into()];
+                    args.extend(targets.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()));
+                    a = Some(Act::Run("tar", args));
+                }
             }
             ui.separator();
-            if ui.button("Move to trash").clicked() { a = Some(Act::Run("gio", vec!["trash".into(), "--".into(), s(&path)])); }
+            if ui.button(if many { format!("Move {} items to trash", targets.len()) } else { "Move to trash".into() }).clicked() { a = Some(Act::Run("gio", trash(&targets))); }
             if let Some(a) = a { out.push(a); ui.close_menu(); }
         });
     }
@@ -343,14 +416,32 @@ impl eframe::App for App {
         while let Ok((p, img)) = self.res.try_recv() {
             if let Some(img) = img { let t = ctx.load_texture(s(&p), img, Default::default()); self.thumbs.insert(p, Some(t)); }
         }
+        while let Ok(done) = self.jobs.1.try_recv() {
+            self.extracting -= 1;
+            self.reload();
+            match done {
+                Ok(p) => {
+                    self.notify(format!("Extracted '{}'", p.file_name().unwrap_or_default().to_string_lossy()));
+                    if self.pick.is_none() && p.parent() == Some(self.path().as_path()) { self.reveal(&[p]); }
+                }
+                Err(e) => { self.toast = None; self.status = e; }
+            }
+        }
+        if self.extracting > 0 {
+            if self.toast.is_none() { self.notify("Extracting…".into()); }
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if self.polled.elapsed().as_secs() >= 5 { self.drives = sys::drives(); self.usb = sys::usb(); self.polled = Instant::now(); }
         ctx.request_repaint_after(std::time::Duration::from_secs(5));
         let before = (self.hidden, self.list, self.zoom, self.sort, self.desc, self.folders_first);
         let here = self.path();
 
         let (back, up) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)), i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)));
+        let forward = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)));
         let free = !self.settings && self.dialog.is_none() && self.confirm.is_none();
         if free && back || (free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Backspace))) { out.push(Act::Back); }
+        if free && forward { out.push(Act::Forward); }
+        if self.pick.is_some() && free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) { std::process::exit(0); }
         if up { if let Some(p) = here.parent() { out.push(Act::Go(p.into())); } }
         if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
             let k = if ctx.input(|i| i.modifiers.shift) { Ask::Folder } else { Ask::File };
@@ -358,14 +449,16 @@ impl eframe::App for App {
         }
         if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::T)) { out.push(Act::NewTab); }
         if free && self.tabs.len() > 1 && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::W)) { out.push(Act::CloseTab(self.tab)); }
+        // Ctrl + scroll wheel (or a trackpad pinch) resizes the view.
         if free { let z = ctx.input(|i| i.zoom_delta()); if z != 1.0 { self.zoom = (self.zoom * z).clamp(0.7, 2.0); } }
         if free && !ctx.wants_keyboard_input() {
-            if let Some(p) = self.sel.clone() {
+            if let Some(p) = self.sel.first().cloned() {
                 let (enter, del, f2) = ctx.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Delete), i.key_pressed(egui::Key::F2)));
                 if enter { out.push(Act::Open(p.clone())); }
-                if del { out.push(Act::Run("gio", vec!["trash".into(), "--".into(), s(&p)])); }
-                if f2 { let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); out.push(Act::Ask(Ask::Rename, p, n)); }
+                if del && self.pick.is_none() { out.push(Act::Run("gio", trash(&self.sel))); }
+                if f2 && self.sel.len() == 1 { let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); out.push(Act::Ask(Ask::Rename, p, n)); }
             }
+            if ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::A)) && self.pick.as_ref().map_or(true, |k| k.multiple) { self.sel = self.visible(); }
         }
         let frame = |c: Color32, x: f32, y: f32| egui::Frame::none().fill(c).inner_margin(egui::Margin::symmetric(x, y));
 
@@ -411,11 +504,18 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("bar").frame(frame(ctx.style().visuals.panel_fill, 16.0, 12.0)).show(ctx, |ui| {
             let (full, _) = ui.allocate_exact_size(vec2(ui.available_width(), 36.0), egui::Sense::hover());
-            let left = egui::Rect::from_min_size(full.min, vec2(110.0, 36.0));
+            let left = egui::Rect::from_min_size(full.min, vec2(232.0, 36.0));
             let search = egui::Rect::from_min_max(egui::pos2(full.right() - (full.width() * 0.28).min(280.0), full.top()), full.max);
             let mid = egui::Rect::from_min_max(egui::pos2(left.right() + 8.0, full.top()), egui::pos2(search.left() - 12.0, full.bottom()));
             let lay = egui::Layout::left_to_right(egui::Align::Center);
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(left).layout(lay), |ui| {
+            let t = &self.tabs[self.tab];
+            for (ic, can, a, tip) in [("left", !t.1.is_empty(), Act::Back, "Back (Alt+Left)"), ("right", !t.2.is_empty(), Act::Forward, "Forward (Alt+Right)")] {
+                let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), egui::Sense::click());
+                if can && resp.hovered() { ui.painter().rect_filled(r, 8.0, RAISED); }
+                icon(ui, ic, r.center(), 16.0, Color32::from_gray(if can { 220 } else { 80 }));
+                if resp.on_hover_text(tip).clicked() && can { out.push(a); }
+            }
             ui.menu_button("File", |ui| {
                 let mut hit = false;
                 if ui.button("New Tab").clicked() { out.push(Act::NewTab); hit = true; }
@@ -434,6 +534,18 @@ impl eframe::App for App {
                 ui.radio_value(&mut self.list, false, "Grid view");
                 ui.radio_value(&mut self.list, true, "List view");
                 ui.checkbox(&mut self.hidden, "Show hidden directories");
+            });
+            ui.menu_button("Sort", |ui| {
+                for (label, sort, desc) in [("Default sort (A to Z)", 0, false), ("Z to A", 0, true), ("Newest to oldest", 2, true), ("Oldest to newest", 2, false),
+                    ("Largest to smallest", 1, true), ("Smallest to largest", 1, false), ("File type", 3, false)] {
+                    if ui.radio((self.sort, self.desc) == (sort, desc), label).clicked() {
+                        (self.sort, self.desc) = (sort, desc);
+                        if (sort, desc) == (0, false) { self.folders_first = true; }
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                ui.checkbox(&mut self.folders_first, "Folders first");
             });
             });
             ui.painter().rect_filled(mid, 10.0, RAISED);
@@ -469,7 +581,7 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let many = self.tabs.len() > 1;
                 let w = ((ui.available_width() - 56.0) / self.tabs.len() as f32).clamp(120.0, 220.0);
-                for (i, (p, _)) in self.tabs.iter().enumerate() {
+                for (i, (p, ..)) in self.tabs.iter().enumerate() {
                     let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("/".into());
                     let (r, resp) = ui.allocate_exact_size(vec2(w, 36.0), egui::Sense::click());
                     let on = i == self.tab;
@@ -495,6 +607,12 @@ impl eframe::App for App {
                 if resp.on_hover_text("New tab (Ctrl+T)").clicked() { out.push(Act::NewTab); }
             });
         });
+
+        if let Some(b) = self.pick.as_mut().map(|p| p.bar(ctx, &self.sel)) {
+            if b.cancel { std::process::exit(0); }
+            if b.refilter { out.push(Act::Reload); }
+            if b.accept { out.push(Act::Accept); }
+        }
 
         egui::CentralPanel::default().frame(frame(ctx.style().visuals.panel_fill, 20.0, 10.0)).show(ctx, |ui| {
             ui.set_opacity(fade);
@@ -535,13 +653,18 @@ impl eframe::App for App {
                     (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::ArrowDown)) });
                 let step: isize = if l { -1 } else if r { 1 } else if u { -(cols as isize) } else if d { cols as isize } else { 0 };
                 if step != 0 {
-                    let cur = self.sel.as_ref().and_then(|p| shown.iter().position(|&i| &self.items[i].path == p));
+                    let cur = self.sel.last().and_then(|p| shown.iter().position(|&i| &self.items[i].path == p));
                     let next = cur.map_or(0, |c| (c as isize + step).clamp(0, shown.len() as isize - 1) as usize);
-                    self.sel = Some(self.items[shown[next]].path.clone());
+                    self.sel = vec![self.items[shown[next]].path.clone()];
                     kb_row = Some(next / cols);
                 }
             }
             if go_top { kb_row = Some(0); }
+            if self.reveal_frames > 0 {
+                self.reveal_frames -= 1;
+                kb_row = self.sel.first().and_then(|p| shown.iter().position(|&i| &self.items[i].path == p)).map(|n| n / cols);
+                ctx.request_repaint();
+            }
             egui::ScrollArea::vertical().id_salt(&here).auto_shrink(false).show_rows(ui, size.y, shown.len().div_ceil(cols), |ui, range| {
                 if let Some(row) = kb_row {
                     let y = ui.min_rect().top() + (row as f32 - range.start as f32) * (size.y + gap);
@@ -553,15 +676,15 @@ impl eframe::App for App {
 
         if let Some((k, p, mut a, mut b)) = self.dialog.take() {
             let (mut ok, mut cancel) = (false, false);
-            let (head, action) = match k { Ask::Rename => ("Rename", "Rename"), Ask::Move => ("Move to", "Move"), Ask::Copy => ("Copy to", "Copy"), Ask::With => ("Open with", "Open"), Ask::Shortcut => ("Add New Shortcut", "Add shortcut"), Ask::Folder => ("New Folder", "Create"), Ask::File => ("New File", "Create") };
+            let (head, action) = match k { Ask::Rename => ("Rename", "Rename"), Ask::Move => ("Move to", "Move"), Ask::Copy => ("Copy to", "Copy"), Ask::Extract => ("Extract to", "Extract"), Ask::With => ("Open with", "Open"), Ask::Shortcut => ("Add New Shortcut", "Add shortcut"), Ask::Folder => ("New Folder", "Create"), Ask::File => ("New File", "Create") };
             let typed = match a.strip_prefix("~/") { Some(r) => s(&sys::home().join(r)), None => a.clone() };
             let target = here.join(&typed);
             let outside = modal(ctx, since, "dialog", |ui| {
                 title(ui, head);
                 if k == Ask::Shortcut { ui.label(RichText::new("Folder").color(MUTED)); }
-                let first = field(ui, &mut a, match k { Ask::With => "Command, for example gimp", Ask::Move | Ask::Copy | Ask::Shortcut => "/path/to/folder", _ => "Name" });
+                let first = field(ui, &mut a, match k { Ask::With => "Command, for example gimp", Ask::Move | Ask::Copy | Ask::Extract | Ask::Shortcut => "/path/to/folder", _ => "Name" });
                 if ui.memory(|m| m.focused().is_none()) { first.request_focus(); }
-                if matches!(k, Ask::Shortcut | Ask::Move | Ask::Copy) {
+                if matches!(k, Ask::Shortcut | Ask::Move | Ask::Copy | Ask::Extract) {
                     let (dir, start) = if typed.ends_with('/') { (Some(target.as_path()), String::new()) } else { (target.parent(), target.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default()) };
                     let mut found: Vec<PathBuf> = dir.and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path())
                         .filter(|p| p.is_dir() && p.file_name().is_some_and(|n| { let n = n.to_string_lossy().to_lowercase(); n.starts_with(&start) && (!n.starts_with('.') || start.starts_with('.')) })).collect();
@@ -673,6 +796,7 @@ impl eframe::App for App {
                         ui.selectable_value(&mut self.sort, 0, "Name");
                         ui.selectable_value(&mut self.sort, 1, "Size");
                         ui.selectable_value(&mut self.sort, 2, "Modified");
+                        ui.selectable_value(&mut self.sort, 3, "Type");
                     });
                     toggle(ui, &mut self.folders_first, "Folders first", "Keep folders above files");
                     toggle(ui, &mut self.desc, "Reverse order", "Sort from Z to A, or biggest first");
@@ -724,18 +848,27 @@ fn main() -> eframe::Result {
     }
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some("--extract".as_ref()) { extract::cli(args); }
+    if first.as_deref() == Some("--portal".as_ref()) {
+        if let Err(e) = portal::serve() { eprintln!("phoenix-explorer portal: {e}"); std::process::exit(1); }
+    }
+    let pick = (first.as_deref() == Some("--pick".as_ref())).then(|| picker::Pick::from_args(&mut args));
     let play = first.as_deref() == Some("--play".as_ref());
     let view = if play || first.as_deref() == Some("--view".as_ref()) { args.next().and_then(|p| fs::canonicalize(p).ok()) } else { None };
-    let start = first.map(PathBuf::from).and_then(|p| fs::canonicalize(p).ok()).unwrap_or_else(sys::home);
+    let reveal: Vec<PathBuf> = if first.as_deref() == Some("--select".as_ref()) { args.by_ref().map(PathBuf::from).collect() } else { vec![] };
+    let start = pick.as_ref().map(|p| p.dir.clone()).or_else(|| reveal.first()?.parent().map(Into::into)).or(first.map(PathBuf::from)).and_then(|p| fs::canonicalize(p).ok()).unwrap_or_else(sys::home);
     let mac = fs::read_to_string(config()).unwrap_or_default().contains("mac\ttrue");
+    let (app_id, title, size) = match &pick { Some(p) => ("phoenix-explorer-dialog", p.title.clone(), [960.0, 640.0]), None => ("phoenix-explorer", "Phoenix Explorer".into(), [1100.0, 720.0]) };
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_app_id("phoenix-explorer").with_icon(icon_data(mac)).with_inner_size([1100.0, 720.0]),
+        // GNOME holds back frames for covered windows; with vsync the player would freeze there.
+        vsync: !play,
+        viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_icon(icon_data(mac)).with_inner_size(size),
         ..Default::default()
     };
-    eframe::run_native("Phoenix Explorer", options, Box::new(|cc| {
+    eframe::run_native(&title, options, Box::new(|cc| {
         let ctx = &cc.egui_ctx;
         style(ctx);
-        let app: Box<dyn eframe::App> = match view { Some(p) if play => Box::new(player::Player::new(ctx, p)?), Some(p) => Box::new(viewer::Viewer::new(ctx, p)), None => Box::new(App::new(ctx, start)) };
+        let app: Box<dyn eframe::App> = match view { Some(p) if play => Box::new(player::Player::new(ctx, p)?), Some(p) => Box::new(viewer::Viewer::new(ctx, p)), None => { let mut a = App::new(ctx, start); a.pick = pick; a.reveal(&reveal); a.reload(); Box::new(a) } };
         Ok(app)
     }))
 }

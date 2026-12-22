@@ -1,0 +1,14 @@
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/7f0f09b617ecbacb/out/thiserror-7f0f09b617ecbacb.d: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/73d5f4474b15de7b/out/private.rs
+
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/7f0f09b617ecbacb/out/libthiserror-7f0f09b617ecbacb.rlib: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/73d5f4474b15de7b/out/private.rs
+
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/7f0f09b617ecbacb/out/libthiserror-7f0f09b617ecbacb.rmeta: /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs /home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs /home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/73d5f4474b15de7b/out/private.rs
+
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/lib.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/aserror.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/display.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/var.rs:
+/home/arch/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/thiserror-2.0.21/src/private.rs:
+/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/73d5f4474b15de7b/out/private.rs:
+
+# env-dep:OUT_DIR=/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/thiserror/73d5f4474b15de7b/out

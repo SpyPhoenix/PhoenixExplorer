@@ -3,7 +3,7 @@ use eframe::egui::{Key, Rect, Sense};
 use gst::prelude::*;
 use gstreamer as gst;
 use gstreamer_app as gst_app;
-use std::sync::Mutex;
+use std::sync::{mpsc, Mutex};
 
 type Shared = Arc<Mutex<Option<egui::ColorImage>>>;
 
@@ -25,7 +25,7 @@ fn clock(t: f64) -> String {
 }
 
 pub struct Player {
-    play: gst::Element, files: Vec<PathBuf>, at: usize,
+    play: gst::Element, messages: mpsc::Receiver<gst::Message>, repeat: Arc<Mutex<(bool, f64)>>, files: Vec<PathBuf>, at: usize,
     frame: Shared, tex: Option<egui::TextureHandle>,
     title: String, artist: String, album: String, cover: Option<egui::ColorImage>, cover_tex: Option<egui::TextureHandle>, scrub: bool,
     playing: bool, looping: bool, muted: bool, speed: f64, volume: f64, pos: f64, dur: f64, error: String,
@@ -44,14 +44,29 @@ impl Player {
             .build());
         let play = gst::ElementFactory::make("playbin").build()?;
         play.set_property("video-sink", &sink);
+        // Keep voices at normal pitch when the speed changes, and respect phone rotation.
         if let Ok(f) = gst::ElementFactory::make("scaletempo").build() { play.set_property("audio-filter", &f); }
         if let Ok(f) = gst::ElementFactory::make("videoflip").build() { f.set_property_from_str("video-direction", "auto"); play.set_property("video-filter", &f); }
+        // Messages are read on their own thread so looping works while the window isn't being redrawn.
+        let repeat = Arc::new(Mutex::new((false, 1.0)));
+        let (tx, messages) = mpsc::channel();
+        let bus = play.bus().ok_or("no message bus")?;
+        let (weak, again, c) = (play.downgrade(), repeat.clone(), ctx.clone());
+        std::thread::spawn(move || for msg in bus.iter_timed(gst::ClockTime::NONE) {
+            if let (gst::MessageView::Eos(_), Some(play)) = (msg.view(), weak.upgrade()) {
+                let (looping, speed) = *again.lock().unwrap();
+                if looping { let _ = play.seek(speed, gst::SeekFlags::FLUSH, gst::SeekType::Set, Some(gst::ClockTime::ZERO), gst::SeekType::None, gst::ClockTime::NONE); continue; }
+                let _ = play.set_state(gst::State::Paused);
+            }
+            if tx.send(msg).is_err() { break; }
+            c.request_repaint();
+        });
         let mut files: Vec<PathBuf> = path.parent().and_then(|d| fs::read_dir(d).ok()).into_iter().flatten().flatten().map(|e| e.path())
             .filter(|p| *p == path || (matches!(kind(p), "video" | "audio") && !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.'))).collect();
         files.sort_by_key(|p| s(p).to_lowercase());
         if files.is_empty() { files.push(path.clone()); }
         let at = files.iter().position(|p| *p == path).unwrap_or(0);
-        let mut me = Player { play, files, at, frame, tex: None, title: String::new(), artist: String::new(), album: String::new(), cover: None, cover_tex: None, scrub: false, playing: true, looping: false, muted: false, speed: 1.0, volume: 0.8, pos: 0.0, dur: 0.0, error: String::new() };
+        let mut me = Player { play, messages, repeat, files, at, frame, tex: None, title: String::new(), artist: String::new(), album: String::new(), cover: None, cover_tex: None, scrub: false, playing: true, looping: false, muted: false, speed: 1.0, volume: 0.8, pos: 0.0, dur: 0.0, error: String::new() };
         me.load(ctx, at);
         Ok(me)
     }
@@ -97,6 +112,7 @@ fn scrim(ui: &egui::Ui, r: Rect, top: u8, bottom: u8) {
     ui.painter().add(egui::Shape::mesh(m));
 }
 
+/// Thin bar that grows on hover and shows a tooltip. Returns (picked fraction, released, dragging).
 fn scrubber(ui: &mut egui::Ui, width: f32, frac: f32, tip: impl Fn(f32) -> String) -> (Option<f32>, bool, bool) {
     let (r, resp) = ui.allocate_exact_size(vec2(width, 22.0), Sense::click_and_drag());
     let t = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || resp.dragged(), 0.12);
@@ -132,9 +148,9 @@ impl eframe::App for Player {
             match &mut self.tex { Some(t) => t.set(img, Default::default()), None => self.tex = Some(ctx.load_texture("video", img, Default::default())) }
         }
         if let Some(img) = self.cover.take() { self.cover_tex = Some(ctx.load_texture("cover", img, Default::default())); }
-        while let Some(msg) = self.play.bus().and_then(|b| b.pop()) {
+        while let Ok(msg) = self.messages.try_recv() {
             match msg.view() {
-                gst::MessageView::Eos(_) => if self.looping { self.seek(0.0, true) } else { self.pos = self.dur; self.playing = false; let _ = self.play.set_state(gst::State::Paused); },
+                gst::MessageView::Eos(_) => { self.pos = self.dur; self.playing = false; }
                 gst::MessageView::Error(e) => self.error = e.error().to_string(),
                 gst::MessageView::Tag(t) => {
                     let tags = t.tags();
@@ -247,6 +263,8 @@ impl eframe::App for Player {
             }
         });
         if fullscreen { ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full)); }
+        *self.repeat.lock().unwrap() = (self.looping, self.speed);
+        // Stop a focused button from also reacting to the shortcuts.
         ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
     }
 }

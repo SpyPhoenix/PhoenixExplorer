@@ -26,6 +26,7 @@ pub fn drives() -> Vec<Drive> {
     }).collect()
 }
 
+/// Only USB network adapters and phones: mice, keyboards and hubs stay out.
 pub fn usb() -> Vec<String> {
     let all: Vec<_> = fs::read_dir("/sys/bus/usb/devices").into_iter().flatten().flatten().collect();
     let mut v: Vec<String> = all.iter().filter(|d| {

@@ -1,0 +1,1 @@
+cargo:rustc-env=MIME_TYPES_GENERATED_PATH=/home/arch/Downloads/gigaupdatesfam/phoenix-explorer/target/release/build/mime_guess/810f45486ceaa5b0/out/mime_types_generated.rs

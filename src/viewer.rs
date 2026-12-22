@@ -62,6 +62,7 @@ impl Viewer {
         let _ = self.req.send(p);
     }
     fn step(&mut self, ctx: &egui::Context, by: usize) { self.show(ctx, (self.at + by) % self.files.len()); }
+    /// Zoom while keeping the point `from_centre` still.
     fn scale(&mut self, factor: f32, from_centre: Vec2) {
         let new = (self.shown * factor).clamp(0.02, 32.0);
         self.pan = (self.pan - from_centre) * (new / self.shown) + from_centre;

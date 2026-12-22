@@ -1,6 +1,8 @@
+//! The "Open" / "Save As" dialog mode.
 use eframe::egui::{self, Color32};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt, path::{Path, PathBuf}};
 
+/// Label and rules; a rule is (0, glob) or (1, MIME type).
 pub type Filter = (String, Vec<(u32, String)>);
 
 pub struct Pick { pub mode: String, pub multiple: bool, pub title: String, label: String, pub name: String, pub dir: PathBuf, filters: Vec<Filter>, filter: usize, replace: Option<PathBuf> }
@@ -33,6 +35,7 @@ impl Pick {
         self.replace = None;
         if self.mode == "save" && !p.is_dir() { self.name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(); }
     }
+    /// Prints the result and quits, or returns the folder to step into.
     pub fn accept(&mut self, sel: &[PathBuf], here: &Path) -> Option<PathBuf> {
         let one_dir = sel.first().filter(|p| sel.len() == 1 && p.is_dir()).cloned();
         let paths: Vec<PathBuf> = match self.mode.as_str() {
@@ -82,13 +85,14 @@ impl Pick {
     }
 }
 
+/// Click selects one, Ctrl toggles, Shift takes everything from the first pick to the clicked one.
 pub fn select(sel: &mut Vec<PathBuf>, p: &Path, m: egui::Modifiers, order: &[PathBuf]) {
     let at = |x: &Path| order.iter().position(|o| o == x);
     if m.shift {
         if let Some((first, a, b)) = sel.first().and_then(|f| Some((f.clone(), at(f)?, at(p)?))) {
             *sel = order[a.min(b)..=a.max(b)].to_vec();
             sel.retain(|x| *x != first);
-            sel.insert(0, first);
+            sel.insert(0, first); // the first pick stays the anchor
             return;
         }
     }
