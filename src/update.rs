@@ -1,11 +1,9 @@
-//! Looks for a newer release on GitHub. Pressing the notification builds it, installs it and restarts.
 use eframe::egui::{self, vec2, Color32, RichText};
 use std::{fs, path::{Path, PathBuf}, process::{Command, Stdio}, sync::mpsc, thread};
 
 const VERSION: &str = include_str!("../VERSION.txt");
 const REPO: &str = "https://github.com/SpyPhoenix/PhoenixExplorer";
 
-/// Runs under a lock as `sh -c SCRIPT sh <source url> <work folder>`. Everything it prints goes to the log.
 const SCRIPT: &str = r#"set -e
 exec > "$2/update.log" 2>&1
 rm -rf "$2/src" && mkdir -p "$2/src"
@@ -15,28 +13,25 @@ cd "$2/src"
 CARGO_TARGET_DIR="$2/target" sh install.sh
 rm -rf "$2/src" "$2/release.tar.gz""#;
 
-/// "v3.0.0" becomes [3, 0, 0].
 fn number(version: &str) -> Option<Vec<u64>> {
     let mut n = version.trim().trim_start_matches(['v', 'V']).split('.').map(|p| p.parse().ok()).collect::<Option<Vec<u64>>>()?;
     n.resize(n.len().max(3), 0);
     Some(n)
 }
 
-/// The latest release's tag, if it is newer than this build. Offline or any error just means no.
-fn latest() -> Option<String> {
-    // /releases/latest redirects to the newest tag, which avoids GitHub's API and its rate limit.
+fn latest() -> Result<Option<String>, ()> {
     let url = format!("{REPO}/releases/latest");
-    let out = Command::new("curl").args(["-fsSIL", "--max-time", "15", "-o", "/dev/null", "-w", "%{url_effective}", &url]).stdin(Stdio::null()).output().ok()?;
-    let tag = String::from_utf8(out.stdout).ok()?.rsplit_once("/releases/tag/")?.1.trim().to_string();
-    (number(&tag)? > number(VERSION)?).then_some(tag)
+    let out = Command::new("curl").args(["-fsSIL", "--connect-timeout", "8", "--max-time", "15", "-o", "/dev/null", "-w", "%{url_effective}", &url]).stdin(Stdio::null()).output().map_err(|_| ())?;
+    if !out.status.success() { return Err(()); }
+    let to = String::from_utf8_lossy(&out.stdout);
+    let tag = to.rsplit_once("/releases/tag/").map(|(_, tag)| tag.trim().to_string());
+    Ok(tag.filter(|tag| matches!((number(tag), number(VERSION)), (Some(theirs), Some(ours)) if theirs > ours)))
 }
 
 fn install(tag: &str) -> Result<(), String> {
     let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from).unwrap_or_else(|| crate::sys::home().join(".cache")).join("phoenix-explorer");
     fs::create_dir_all(&cache).map_err(|e| e.to_string())?;
-    // Started from the app menu, PATH can miss a rustup install.
     let path = format!("{}:{}", crate::sys::home().join(".cargo/bin").display(), std::env::var("PATH").unwrap_or_default());
-    // The lock stops two windows building over each other; -o keeps the restarted service from holding on to it.
     let done = Command::new("flock").args(["-n", "-o", "-E", "75"]).arg(cache.join("lock")).args(["sh", "-c", SCRIPT, "sh"])
         .arg(format!("{REPO}/archive/refs/tags/{tag}.tar.gz")).arg(&cache)
         .env("PATH", path).stdin(Stdio::null()).status().map_err(|e| e.to_string())?;
@@ -47,41 +42,104 @@ fn install(tag: &str) -> Result<(), String> {
     }
 }
 
-enum Card { Hidden, Available(String), Updating(String), Failed(String, String) }
-enum Msg { Found(String), Installed(Result<(), String>) }
+enum Check { Running, Latest, Newer(String), Failed }
+enum Install { Idle, Running(String), Failed(String) }
+enum Msg { Checked(Result<Option<String>, ()>, bool), Installed(Result<(), String>) }
 
-pub struct Update { card: Card, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, packaged: bool }
+pub struct Update { check: Check, install: Install, card: bool, pub open: bool, tx: mpsc::Sender<Msg>, rx: mpsc::Receiver<Msg>, packaged: bool }
 
 impl Update {
-    /// Checks in the background and says nothing unless there is something newer.
     pub fn check(ctx: egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
-        let found = tx.clone();
-        thread::spawn(move || if let Some(tag) = latest() { let _ = found.send(Msg::Found(tag)); ctx.request_repaint(); });
-        // A copy in /usr belongs to the package manager, so it must not overwrite itself.
         let packaged = std::env::current_exe().is_ok_and(|x| x.starts_with("/usr"));
-        Update { card: Card::Hidden, tx, rx, packaged }
+        let mut update = Update { check: Check::Latest, install: Install::Idle, card: false, open: false, tx, rx, packaged };
+        update.look(&ctx, true);
+        update
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, here: &Path) {
+    fn look(&mut self, ctx: &egui::Context, at_start: bool) {
+        self.check = Check::Running;
+        let (done, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || { let _ = done.send(Msg::Checked(latest(), at_start)); ctx.request_repaint(); });
+    }
+
+    pub fn open(&mut self, ctx: &egui::Context) {
+        self.open = true;
+        if !matches!(self.check, Check::Running | Check::Newer(_)) { self.look(ctx, false); }
+    }
+
+    fn start(&mut self, ctx: &egui::Context) {
+        let Check::Newer(tag) = &self.check else { return };
+        if self.packaged || matches!(self.install, Install::Running(_)) { return; }
+        let tag = tag.clone();
+        self.install = Install::Running(tag.clone());
+        let (done, ctx) = (self.tx.clone(), ctx.clone());
+        thread::spawn(move || { let _ = done.send(Msg::Installed(install(&tag))); ctx.request_repaint(); });
+    }
+
+    pub fn show(&mut self, ctx: &egui::Context, here: &Path, since: f64) -> bool {
+        let mut offline = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                Msg::Found(tag) => self.card = Card::Available(tag),
+                Msg::Checked(result, at_start) => self.check = match result {
+                    Ok(Some(tag)) => { self.card |= at_start; Check::Newer(tag) }
+                    Ok(None) => Check::Latest,
+                    Err(()) => { offline |= at_start; Check::Failed }
+                },
                 Msg::Installed(Ok(())) => {
                     let _ = Command::new(crate::sys::home().join(".local/bin/phoenix-explorer")).arg(here).spawn();
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                Msg::Installed(Err(why)) => if let Card::Updating(tag) = &self.card { self.card = Card::Failed(tag.clone(), why); }
+                Msg::Installed(Err(why)) => self.install = Install::Failed(why),
             }
         }
-        let (title, text) = match &self.card {
-            Card::Hidden => return,
-            Card::Available(_) if self.packaged => ("New update available!".to_string(), "Update it through the AUR (yay or paru).".to_string()),
-            Card::Available(_) => ("New update available!".into(), "Press the notification to update.".into()),
-            Card::Updating(tag) => (format!("Updating to {tag}…"), "This takes a few minutes, then Phoenix restarts.".into()),
-            Card::Failed(_, why) => ("The update failed".into(), format!("{why}\nPress to try again.")),
+        if self.open { self.panel(ctx, since); } else if self.card { self.notification(ctx); }
+        offline
+    }
+
+    fn panel(&mut self, ctx: &egui::Context, since: f64) {
+        let (mut close, mut again, mut go) = (false, false, false);
+        let note = |ui: &mut egui::Ui, text: String| { ui.label(RichText::new(text).color(crate::MUTED)); };
+        let outside = crate::modal(ctx, since, "version", |ui| {
+            crate::title(ui, "Version");
+            ui.label(RichText::new(format!("You're on {}", VERSION.trim())).color(Color32::WHITE));
+            match (&self.install, &self.check) {
+                (Install::Running(tag), _) => {
+                    note(ui, format!("Updating to {tag}. This takes a few minutes, then Phoenix restarts."));
+                    ui.spinner();
+                }
+                (Install::Failed(why), _) => {
+                    note(ui, format!("The update failed. {why}"));
+                    go = crate::primary(ui, "Try again", true);
+                }
+                (_, Check::Running) => { ui.horizontal(|ui| { ui.spinner(); note(ui, "Checking for updates…".into()); }); }
+                (_, Check::Latest) => note(ui, "Phoenix Explorer is up to date.".into()),
+                (_, Check::Newer(tag)) if self.packaged => note(ui, format!("{tag} is available. Update it through the AUR (yay or paru).")),
+                (_, Check::Newer(tag)) => {
+                    note(ui, format!("{tag} is available."));
+                    go = crate::primary(ui, "Update now", true);
+                }
+                (_, Check::Failed) => {
+                    note(ui, "Version checking for updates failed. Please connect to the internet and press try again.".into());
+                    again = crate::primary(ui, "Try again", true);
+                }
+            }
+            close = ui.button("Close").clicked();
+        });
+        if close || outside { self.open = false; }
+        if again { self.look(ctx, false); }
+        if go { self.start(ctx); }
+    }
+
+    fn notification(&mut self, ctx: &egui::Context) {
+        let (title, text) = match (&self.install, &self.check) {
+            (Install::Running(tag), _) => (format!("Updating to {tag}…"), "This takes a few minutes, then Phoenix restarts.".to_string()),
+            (Install::Failed(why), _) => ("The update failed".into(), format!("{why}\nPress to try again.")),
+            (_, Check::Newer(_)) if self.packaged => ("New update available!".into(), "Update it through the AUR (yay or paru).".into()),
+            (_, Check::Newer(_)) => ("New update available!".into(), "Press the notification to update.".into()),
+            _ => return,
         };
-        let busy = matches!(self.card, Card::Updating(_));
+        let busy = matches!(self.install, Install::Running(_));
         let (mut press, mut close) = (false, false);
         egui::Area::new(egui::Id::new("update")).order(egui::Order::Foreground).anchor(egui::Align2::RIGHT_BOTTOM, [-24.0, -24.0]).show(ctx, |ui| {
             egui::Frame::none().fill(crate::SIDE).stroke(egui::Stroke::new(1.0_f32, Color32::from_white_alpha(30))).rounding(14.0).inner_margin(14.0)
@@ -103,13 +161,7 @@ impl Update {
                     });
                 });
         });
-        if close { self.card = Card::Hidden; }
-        if press && !self.packaged {
-            let (Card::Available(tag) | Card::Failed(tag, _)) = &self.card else { return };
-            let tag = tag.clone();
-            self.card = Card::Updating(tag.clone());
-            let (done, ctx) = (self.tx.clone(), ctx.clone());
-            thread::spawn(move || { let _ = done.send(Msg::Installed(install(&tag))); ctx.request_repaint(); });
-        }
+        if close { self.card = false; }
+        if press { self.start(ctx); }
     }
 }

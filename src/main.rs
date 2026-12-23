@@ -25,7 +25,6 @@ enum Ask { Rename, Move, Copy, With, Shortcut, Folder, File, Extract }
 struct Item { path: PathBuf, name: String, dir: bool, size: u64, modified: std::time::SystemTime }
 #[derive(Clone)]
 struct Toast { icon: &'static str, body: String, undo: Option<(usize, String, PathBuf)>, at: Instant }
-/// A finished archive job: what was done, and the new path or why it failed.
 type Done = (&'static str, Result<PathBuf, String>);
 struct App {
     path_edit: Option<String>, path_focus: bool, update: Option<update::Update>,
@@ -55,7 +54,7 @@ fn kind(p: &Path) -> &'static str {
 }
 fn svg_bytes(k: &str) -> &'static [u8] {
     macro_rules! icons { ($($n:literal)*) => { match k { $($n => include_bytes!(concat!("../assets/icons/", $n, ".svg")).as_slice(),)* _ => include_bytes!("../assets/icons/file.svg").as_slice() } } }
-    icons!("folder" "folder-documents" "folder-downloads" "folder-music" "folder-pictures" "folder-videos" "zip" "tar" "audio" "video" "image" "code" "pdf" "disc" "home" "documents" "downloads" "music" "pictures" "videos" "trash" "plus" "search" "copy" "drive" "usb" "settings" "pin" "left" "right" "minus" "fit" "rotate-left" "rotate-right" "close" "play" "pause" "prev" "next" "rewind" "forward" "volume" "mute" "loop")
+    icons!("info" "offline" "folder" "folder-documents" "folder-downloads" "folder-music" "folder-pictures" "folder-videos" "zip" "tar" "audio" "video" "image" "code" "pdf" "disc" "home" "documents" "downloads" "music" "pictures" "videos" "trash" "plus" "search" "copy" "drive" "usb" "settings" "pin" "left" "right" "minus" "fit" "rotate-left" "rotate-right" "close" "play" "pause" "prev" "next" "rewind" "forward" "volume" "mute" "loop")
 }
 /// egui caches an SVG at the first size it sees, so icons are drawn here at their exact pixel size instead.
 fn raster(ctx: &egui::Context, name: &str, px: u32) -> egui::TextureHandle {
@@ -239,7 +238,6 @@ impl App {
         let kind_of = |i: &Item| if i.dir { String::new() } else { i.path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default() };
         self.items.sort_by(|a, b| {
             let by_name = || a.name.to_lowercase().cmp(&b.name.to_lowercase());
-            // A folder's own size says nothing about its contents, so folders stay in name order by size.
             let o = match sort { 1 if !(a.dir && b.dir) => a.size.cmp(&b.size), 2 => a.modified.cmp(&b.modified), 3 => kind_of(a).cmp(&kind_of(b)), _ => by_name() };
             let o = if desc { o.reverse() } else { o }.then_with(by_name);
             if first { b.dir.cmp(&a.dir).then(o) } else { o }
@@ -247,20 +245,17 @@ impl App {
         let items = &self.items;
         self.sel.retain(|p| items.iter().any(|i| &i.path == p));
     }
-    /// Selects these files in the current folder and scrolls to them.
     fn reveal(&mut self, files: &[PathBuf]) {
         if files.is_empty() { return; }
         let here = self.path();
         self.sel = files.iter().filter_map(|f| Some(here.join(f.file_name()?))).collect();
         self.hidden |= files.iter().any(|f| f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
-        self.reveal_frames = 3; // the window may still be resizing on the first frame
+        self.reveal_frames = 3;
     }
-    /// The names on screen, in order.
     fn visible(&self) -> Vec<PathBuf> {
         let q = self.search.to_lowercase();
         self.items.iter().filter(|i| (self.hidden || !i.name.starts_with('.')) && i.name.to_lowercase().contains(&q)).map(|i| i.path.clone()).collect()
     }
-    /// What a file action applies to: the whole selection if `p` is part of it.
     fn targets(&self, p: &Path) -> Vec<PathBuf> { if self.sel.iter().any(|x| x == p) { self.sel.clone() } else { vec![p.into()] } }
     fn run(&mut self, cmd: &str, args: &[String]) {
         match Command::new(cmd).args(args).output() {
@@ -270,7 +265,6 @@ impl App {
         }
     }
     fn notify(&mut self, body: String) { self.toast = Some(Toast { icon: "folder", body, undo: None, at: Instant::now() }); }
-    /// Archive work runs off the UI thread; `update` picks up the results.
     fn start(&mut self, working: &'static str, count: usize) -> mpsc::Sender<Done> {
         self.status.clear();
         self.busy += count;
@@ -287,7 +281,6 @@ impl App {
         let done = self.start("Compressing…", 1);
         std::thread::spawn(move || { let _ = done.send(("Created", archive::compress_in_child(&files, suffix))); });
     }
-    /// Goes to what was just made and selects it, unless you've since moved somewhere else.
     fn finish_jobs(&mut self) {
         let made = std::mem::take(&mut self.made);
         self.toast = None;
@@ -297,7 +290,7 @@ impl App {
             self.notify(if made.len() == 1 { format!("{verb} '{name}'") } else { format!("{verb} {} items", made.len()) });
             let here = self.path();
             if let Some(to) = last.parent().filter(|to| here == *to || here == self.started_in) {
-                self.search.clear(); // a search would hide the new item
+                self.search.clear();
                 if here != to { self.act(Act::Go(to.into())); }
                 let files: Vec<PathBuf> = made.iter().filter(|m| m.1.parent() == Some(to)).map(|m| m.1.clone()).collect();
                 self.reveal(&files);
@@ -306,7 +299,6 @@ impl App {
         }
         if let Some(e) = self.job_error.take() { self.status = e; }
     }
-    /// A typed or pasted path: opens a folder, or selects a file inside its folder.
     fn goto(&mut self, text: &str) {
         let t = text.trim();
         let t = ['\'', '"'].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t);
@@ -324,7 +316,7 @@ impl App {
             self.reload();
         } else {
             self.status = format!("Nothing found at {}", to.display());
-            self.path_focus = true; // stay in the box so it can be corrected
+            self.path_focus = true;
         }
     }
     fn act(&mut self, a: Act) {
@@ -458,7 +450,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         let mut out = vec![];
         let now = ctx.input(|i| i.time);
-        let modal_open = self.settings || self.dialog.is_some() || self.confirm.is_some();
+        let versions = self.update.as_ref().is_some_and(|u| u.open);
+        let modal_open = versions || self.settings || self.dialog.is_some() || self.confirm.is_some();
         if modal_open && self.modal_t < 0.0 { self.modal_t = now; } else if !modal_open { self.modal_t = -1.0; }
         let since = self.modal_t;
         if self.nav_at < 0.0 { self.nav_at = now; }
@@ -483,11 +476,10 @@ impl eframe::App for App {
 
         let (back, up) = ctx.input(|i| (i.pointer.button_pressed(egui::PointerButton::Extra1) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft)), i.modifiers.alt && i.key_pressed(egui::Key::ArrowUp)));
         let forward = ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2) || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight)));
-        let free = !self.settings && self.dialog.is_none() && self.confirm.is_none();
+        let free = !versions && !self.settings && self.dialog.is_none() && self.confirm.is_none();
         if free && back || (free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Backspace))) { out.push(Act::Back); }
         if free && forward { out.push(Act::Forward); }
         if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) { self.path_edit = Some(s(&here)); self.path_focus = true; }
-        // Esc in the path box only closes the box, not the whole dialog.
         if self.pick.is_some() && self.path_edit.is_none() && free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) { std::process::exit(0); }
         if up { if let Some(p) = here.parent() { out.push(Act::Go(p.into())); } }
         if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
@@ -511,6 +503,8 @@ impl eframe::App for App {
 
         egui::SidePanel::left("side").exact_width(248.0).resizable(false).frame(frame(SIDE, 14.0, 14.0)).show(ctx, |ui| {
             egui::TopBottomPanel::bottom("foot").frame(frame(SIDE, 0.0, 0.0)).show_separator_line(false).show_inside(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                if let Some(u) = &mut self.update { if row(ui, "info", "Version", u.open).clicked() { u.open(ctx); } }
                 if row(ui, "settings", "Settings", self.settings).clicked() { self.settings = true; }
             });
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -602,7 +596,6 @@ impl eframe::App for App {
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(12.0, 2.0))).layout(lay), |ui| {
                     let mut edit = egui::TextEdit::singleline(text).id_salt("path").frame(false).desired_width(f32::INFINITY).show(ui);
                     if focus {
-                        // Everything starts selected, so pasting replaces it.
                         edit.response.request_focus();
                         let (start, end) = (egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
                         edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
@@ -613,7 +606,6 @@ impl eframe::App for App {
                 });
                 if close { self.path_edit = None; self.status.clear(); }
             } else {
-                // Added before the folder names, so clicks on those still reach them.
                 let empty = ui.interact(mid, egui::Id::new("path_empty"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
                 if empty.clicked() { self.path_edit = Some(s(&here)); self.path_focus = true; }
                 ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(10.0, 2.0))).layout(lay.with_main_align(egui::Align::Center).with_main_justify(false)), |ui| {
@@ -800,7 +792,9 @@ impl eframe::App for App {
         }
 
         let here = self.path();
-        if let Some(u) = &mut self.update { u.show(ctx, &here); }
+        if self.update.as_mut().is_some_and(|u| u.show(ctx, &here, since)) {
+            self.toast = Some(Toast { icon: "offline", body: "Version checking failed. Connect to the internet.".into(), undo: None, at: Instant::now() });
+        }
 
         if let Some(tt) = self.toast.clone() {
             let life = 8.0_f32;
@@ -931,7 +925,6 @@ fn main() -> eframe::Result {
     let mac = fs::read_to_string(config()).unwrap_or_default().contains("mac\ttrue");
     let (app_id, title, size) = match &pick { Some(p) => ("phoenix-explorer-dialog", p.title.clone(), [960.0, 640.0]), None => ("phoenix-explorer", "Phoenix Explorer".into(), [1100.0, 720.0]) };
     let options = eframe::NativeOptions {
-        // GNOME holds back frames for covered windows; with vsync the player would freeze there.
         vsync: !play,
         viewport: egui::ViewportBuilder::default().with_app_id(app_id).with_icon(icon_data(mac)).with_inner_size(size),
         ..Default::default()

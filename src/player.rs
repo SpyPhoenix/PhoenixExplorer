@@ -47,7 +47,6 @@ impl Player {
         // Keep voices at normal pitch when the speed changes, and respect phone rotation.
         if let Ok(f) = gst::ElementFactory::make("scaletempo").build() { play.set_property("audio-filter", &f); }
         if let Ok(f) = gst::ElementFactory::make("videoflip").build() { f.set_property_from_str("video-direction", "auto"); play.set_property("video-filter", &f); }
-        // Messages are read on their own thread so looping works while the window isn't being redrawn.
         let repeat = Arc::new(Mutex::new((false, 1.0)));
         let (tx, messages) = mpsc::channel();
         let bus = play.bus().ok_or("no message bus")?;

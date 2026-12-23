@@ -1,14 +1,10 @@
-//! Making and unpacking archives. Both run in their own process (`--compress`, `--extract`), so they finish even if the window closes.
 use std::{ffi::OsString, fs, io::Write, os::unix::ffi::{OsStrExt, OsStringExt}, path::{Path, PathBuf}, process::{Command, Stdio}};
 
-/// Everything bsdtar opens.
 const ARCHIVES: [&str; 17] = [".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".tar.lzma", ".tar.lz", ".tar", ".tgz", ".tbz2", ".txz", ".tzst", ".zip", ".7z", ".rar", ".iso", ".cpio"];
-/// Single compressed files, with the tool for each.
 const SINGLE: [(&str, &str); 4] = [(".gz", "gzip"), (".bz2", "bzip2"), (".xz", "xz"), (".zst", "zstd")];
 
 fn text(e: std::io::Error) -> String { e.to_string() }
 
-/// The file name without its archive ending, or None if it isn't an archive.
 pub fn stem(p: &Path) -> Option<String> {
     let name = p.file_name()?.to_string_lossy();
     let low = name.to_ascii_lowercase();
@@ -22,7 +18,6 @@ fn unpack(archive: &Path, into: &Path, stem: &str) -> Result<(), String> {
     let single = SINGLE.iter().find(|(e, _)| low.ends_with(e) && !ARCHIVES.iter().any(|a| low.ends_with(a)));
     let out = match single {
         Some((_, tool)) => Command::new(tool).arg("-dc").arg("--").arg(archive).stdin(Stdio::null()).stdout(fs::File::create(into.join(stem)).map_err(text)?).output(),
-        // setsid: with no terminal, bsdtar fails on a password-protected archive instead of waiting for input.
         None => Command::new("setsid").args(["-w", "bsdtar", "-xf"]).arg(archive).arg("-C").arg(into).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).output(),
     }.map_err(text)?;
     if out.status.success() { return Ok(()); }
@@ -30,7 +25,6 @@ fn unpack(archive: &Path, into: &Path, stem: &str) -> Result<(), String> {
     Err(if why.contains("assphrase") || why.contains("ncrypted") { "That archive is password-protected, which Phoenix can't open yet.".into() } else { format!("Couldn't extract: {}", why.trim()) })
 }
 
-/// A name in `dir` that isn't taken: "photos", then "photos 2".
 fn free(dir: &Path, name: &Path, folder: bool) -> PathBuf {
     let (mut to, mut n) = (dir.join(name), 2);
     while to.symlink_metadata().is_ok() {
@@ -43,7 +37,6 @@ fn free(dir: &Path, name: &Path, folder: bool) -> PathBuf {
     to
 }
 
-/// One top-level item is kept as it is; several are wrapped in a folder named after the archive.
 fn settle(temp: &Path, into: &Path, stem: &str) -> Result<PathBuf, String> {
     let mut found = fs::read_dir(temp).map_err(text)?.flatten();
     let first = found.next().ok_or("That archive is empty.")?;
@@ -56,7 +49,6 @@ fn settle(temp: &Path, into: &Path, stem: &str) -> Result<PathBuf, String> {
 fn run(archive: &Path, into: &Path) -> Result<PathBuf, String> {
     let stem = stem(archive).ok_or("That isn't an archive Phoenix can open.")?;
     fs::create_dir_all(into).map_err(text)?;
-    // Unpack out of sight first: a failure leaves nothing half-done and loose files don't spill everywhere.
     let temp = into.join(format!(".phoenix-extract-{}", std::process::id()));
     fs::create_dir(&temp).map_err(text)?;
     let done = unpack(archive, &temp, &stem).and_then(|()| settle(&temp, into, &stem));
@@ -64,17 +56,14 @@ fn run(archive: &Path, into: &Path) -> Result<PathBuf, String> {
     done
 }
 
-/// Packs items from one folder into an archive beside them; the ending picks the format.
 fn compress(suffix: &str, files: &[PathBuf]) -> Result<PathBuf, String> {
     let folder = files.first().and_then(|f| f.parent()).ok_or("Nothing to compress.")?;
     let base = match files { [one] => one.file_name().ok_or("Nothing to compress.")?.to_os_string(), _ => "Archive".into() };
-    // bsdtar reads a leading @ as "copy that archive in", so such names get ./ in front.
     let names = files.iter().filter_map(|f| f.file_name()).map(|n| if n.as_bytes().starts_with(b"@") { Path::new(".").join(n).into_os_string() } else { n.to_os_string() });
     let temp = folder.join(format!(".phoenix-compress-{}{suffix}", std::process::id()));
     let out = Command::new("bsdtar").args(["-a", "-cf"]).arg(&temp).arg("-C").arg(folder).arg("--").args(names).env("LC_ALL", "C.UTF-8").stdin(Stdio::null()).output().map_err(text);
     let done = out.and_then(|o| {
         if !o.status.success() { return Err(format!("Couldn't compress: {}", String::from_utf8_lossy(&o.stderr).trim())); }
-        // "photos.zip", then "photos 2.zip".
         let (mut to, mut n) = (base.clone(), 2);
         to.push(suffix);
         while folder.join(&to).symlink_metadata().is_ok() {
@@ -90,7 +79,6 @@ fn compress(suffix: &str, files: &[PathBuf]) -> Result<PathBuf, String> {
     done
 }
 
-/// `--extract <archive> <folder>` or `--compress <ending> <files…>`: prints the path it made.
 pub fn cli(extracting: bool, mut args: impl Iterator<Item = OsString>) -> ! {
     let first = args.next().unwrap_or_default();
     let done = if extracting { run(Path::new(&first), &PathBuf::from(args.next().unwrap_or_default())) }
@@ -101,7 +89,6 @@ pub fn cli(extracting: bool, mut args: impl Iterator<Item = OsString>) -> ! {
     }
 }
 
-/// Runs `cli` in a new process and returns what it made.
 fn child(args: Vec<OsString>) -> Result<PathBuf, String> {
     let out = std::env::current_exe().and_then(|x| Command::new(x).args(args).output()).map_err(text)?;
     if out.status.success() { Ok(OsString::from_vec(out.stdout).into()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_string()) }
