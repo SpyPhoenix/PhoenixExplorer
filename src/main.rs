@@ -2,7 +2,8 @@ mod sys;
 mod viewer;
 mod player;
 mod picker;
-mod extract;
+mod archive;
+mod update;
 mod portal;
 use eframe::egui::{self, vec2, Color32, RichText};
 use std::{collections::HashMap, fs, path::{Path, PathBuf}, process::Command, sync::{atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}, mpsc, Arc}, time::Instant};
@@ -17,15 +18,18 @@ fn anim(x: f32) -> f32 { if ANIM.load(Relaxed) { x } else { 0.0 } }
 const LOGO: &[u8] = include_bytes!("../assets/PhoenixExplorerLogo.png");
 const MAC: &[u8] = include_bytes!("../assets/PhoenixExplorerMac.png");
 
-enum Act { Go(PathBuf), Back, Forward, Accept, Open(PathBuf), NewTab, CloseTab(usize), Reload, Run(&'static str, Vec<String>), Ask(Ask, PathBuf, String), Unpin(usize), Switch(usize), Select(PathBuf, egui::Modifiers), Deselect, Extract(Vec<PathBuf>, PathBuf) }
+enum Act { Go(PathBuf), Back, Forward, Accept, Open(PathBuf), NewTab, CloseTab(usize), Reload, Run(&'static str, Vec<String>), Ask(Ask, PathBuf, String), Unpin(usize), Switch(usize), Select(PathBuf, egui::Modifiers), Deselect, Extract(Vec<PathBuf>, PathBuf), Compress(Vec<PathBuf>, &'static str), Typed(String) }
 #[derive(Clone, Copy, PartialEq)]
 enum Ask { Rename, Move, Copy, With, Shortcut, Folder, File, Extract }
 
 struct Item { path: PathBuf, name: String, dir: bool, size: u64, modified: std::time::SystemTime }
 #[derive(Clone)]
 struct Toast { icon: &'static str, body: String, undo: Option<(usize, String, PathBuf)>, at: Instant }
+/// A finished archive job: what was done, and the new path or why it failed.
+type Done = (&'static str, Result<PathBuf, String>);
 struct App {
-    jobs: (mpsc::Sender<Result<PathBuf, String>>, mpsc::Receiver<Result<PathBuf, String>>), extracting: usize,
+    path_edit: Option<String>, path_focus: bool, update: Option<update::Update>,
+    jobs: (mpsc::Sender<Done>, mpsc::Receiver<Done>), busy: usize, working: &'static str, started_in: PathBuf, made: Vec<(&'static str, PathBuf)>, job_error: Option<String>,
     tabs: Vec<(PathBuf, Vec<PathBuf>, Vec<PathBuf>)>, pick: Option<picker::Pick>, tab: usize, items: Vec<Item>,
     search: String, status: String, hidden: bool, list: bool, zoom: f32, mac: bool, settings: bool,
     shortcuts: Vec<(String, PathBuf)>, confirm: Option<usize>, toast: Option<Toast>,
@@ -199,7 +203,7 @@ impl App {
         let (tx, res) = mpsc::channel();
         let c = ctx.clone();
         std::thread::spawn(move || for p in rx { let t = thumb(&p); let _ = tx.send((p, t)); c.request_repaint(); });
-        let mut a = App { jobs: mpsc::channel(), extracting: 0, tabs: vec![(start, vec![], vec![])], pick: None, tab: 0, items: vec![], search: String::new(), status: String::new(),
+        let mut a = App { update: None, path_edit: None, path_focus: false, jobs: mpsc::channel(), busy: 0, working: "", started_in: PathBuf::new(), made: vec![], job_error: None, tabs: vec![(start, vec![], vec![])], pick: None, tab: 0, items: vec![], search: String::new(), status: String::new(),
             hidden: false, list: false, zoom: 1.0, mac: false, settings: false, shortcuts: vec![], confirm: None, toast: None, sel: vec![], reveal_frames: 0, scroll_top: false, sort: 0, desc: false, folders_first: true, previews: true, single: false, animations: true, modal_t: -1.0, nav_at: -1.0, dialog: None,
             drives: sys::drives(), usb: sys::usb(), polled: Instant::now(), thumbs: HashMap::new(), req, res };
         for l in fs::read_to_string(config()).unwrap_or_default().lines() {
@@ -266,19 +270,68 @@ impl App {
         }
     }
     fn notify(&mut self, body: String) { self.toast = Some(Toast { icon: "folder", body, undo: None, at: Instant::now() }); }
-    /// Unpacks off the UI thread; `update` picks up the results.
-    fn extract(&mut self, archives: Vec<PathBuf>, into: PathBuf) {
+    /// Archive work runs off the UI thread; `update` picks up the results.
+    fn start(&mut self, working: &'static str, count: usize) -> mpsc::Sender<Done> {
         self.status.clear();
-        self.extracting += archives.len();
-        self.notify("Extracting…".into());
-        let done = self.jobs.0.clone();
-        std::thread::spawn(move || for a in archives { let _ = done.send(extract::spawn(&a, &into)); });
+        self.busy += count;
+        self.working = working;
+        self.started_in = self.path();
+        self.notify(working.into());
+        self.jobs.0.clone()
+    }
+    fn extract(&mut self, archives: Vec<PathBuf>, into: PathBuf) {
+        let done = self.start("Extracting…", archives.len());
+        std::thread::spawn(move || for a in archives { let _ = done.send(("Extracted", archive::extract_in_child(&a, &into))); });
+    }
+    fn compress(&mut self, files: Vec<PathBuf>, suffix: &'static str) {
+        let done = self.start("Compressing…", 1);
+        std::thread::spawn(move || { let _ = done.send(("Created", archive::compress_in_child(&files, suffix))); });
+    }
+    /// Goes to what was just made and selects it, unless you've since moved somewhere else.
+    fn finish_jobs(&mut self) {
+        let made = std::mem::take(&mut self.made);
+        self.toast = None;
+        self.reload();
+        if let Some((verb, last)) = made.last() {
+            let name = last.file_name().unwrap_or_default().to_string_lossy();
+            self.notify(if made.len() == 1 { format!("{verb} '{name}'") } else { format!("{verb} {} items", made.len()) });
+            let here = self.path();
+            if let Some(to) = last.parent().filter(|to| here == *to || here == self.started_in) {
+                self.search.clear(); // a search would hide the new item
+                if here != to { self.act(Act::Go(to.into())); }
+                let files: Vec<PathBuf> = made.iter().filter(|m| m.1.parent() == Some(to)).map(|m| m.1.clone()).collect();
+                self.reveal(&files);
+                self.reload();
+            }
+        }
+        if let Some(e) = self.job_error.take() { self.status = e; }
+    }
+    /// A typed or pasted path: opens a folder, or selects a file inside its folder.
+    fn goto(&mut self, text: &str) {
+        let t = text.trim();
+        let t = ['\'', '"'].iter().find_map(|&q| t.strip_prefix(q)?.strip_suffix(q)).unwrap_or(t);
+        let typed = if t == "~" { sys::home() }
+            else if let Some(rest) = t.strip_prefix("~/") { sys::home().join(rest) }
+            else if t.starts_with("file://") { gstreamer::glib::filename_from_uri(t).map_or_else(|_| t.into(), |u| u.0) }
+            else { self.path().join(t) };
+        let mut to: PathBuf = typed.components().collect();
+        if to.components().any(|c| c == std::path::Component::ParentDir) { to = fs::canonicalize(&to).unwrap_or(to); }
+        if to.is_dir() { self.path_edit = None; self.act(Act::Go(to)); }
+        else if let Some(folder) = to.parent().filter(|_| to.exists()) {
+            self.path_edit = None;
+            self.act(Act::Go(folder.into()));
+            self.reveal(&[to]);
+            self.reload();
+        } else {
+            self.status = format!("Nothing found at {}", to.display());
+            self.path_focus = true; // stay in the box so it can be corrected
+        }
     }
     fn act(&mut self, a: Act) {
         // Clicking the folder you're already in just scrolls back to the top.
         if let Act::Go(p) = &a { if *p == self.path() { self.scroll_top = true; return; } }
         self.scroll_top = false;
-        if matches!(a, Act::Go(_) | Act::Back | Act::Forward | Act::Switch(_) | Act::NewTab | Act::CloseTab(_)) { self.nav_at = -1.0; }
+        if matches!(a, Act::Go(_) | Act::Back | Act::Forward | Act::Switch(_) | Act::NewTab | Act::CloseTab(_)) { self.nav_at = -1.0; self.path_edit = None; }
         match a {
             Act::Go(p) => { if p != self.path() { let old = self.path(); let t = &mut self.tabs[self.tab]; t.1.push(old); t.2.clear(); t.0 = p; self.search.clear(); } self.reload(); }
             Act::Back => if let Some(p) = self.tabs[self.tab].1.pop() { let t = &mut self.tabs[self.tab]; t.2.push(std::mem::replace(&mut t.0, p)); self.search.clear(); self.reload(); },
@@ -301,7 +354,9 @@ impl App {
                 if let Some(k) = &mut self.pick { k.clicked(&p); }
             }
             Act::Deselect => self.sel.clear(),
+            Act::Typed(text) => self.goto(&text),
             Act::Extract(files, into) => self.extract(files, into),
+            Act::Compress(files, suffix) => self.compress(files, suffix),
             Act::Run(c, args) => self.run(c, &args),
             Act::Ask(k, p, text) => self.dialog = Some((k, p, text, String::new())),
             Act::Unpin(i) => self.confirm = Some(i),
@@ -379,7 +434,7 @@ impl App {
                 ui.separator();
                 if ui.button("Rename").clicked() { a = Some(Act::Ask(Ask::Rename, path.clone(), name.clone())); }
             }
-            if targets.iter().all(|t| extract::stem(t).is_some() && t.is_file()) {
+            if targets.iter().all(|t| archive::stem(t).is_some() && t.is_file()) {
                 let label = if many { format!("Extract {} archives here", targets.len()) } else { "Extract here".into() };
                 if ui.button(label).clicked() { a = Some(Act::Extract(targets.clone(), here.clone())); }
                 if ui.button("Extract to…").clicked() { a = Some(Act::Ask(Ask::Extract, path.clone(), String::new())); }
@@ -387,15 +442,11 @@ impl App {
             }
             if ui.button("Move to…").clicked() { a = Some(Act::Ask(Ask::Move, path.clone(), String::new())); }
             if ui.button("Copy to…").clicked() { a = Some(Act::Ask(Ask::Copy, path.clone(), String::new())); }
-            if ui.button("Compress").clicked() {
-                let to = if many { here.join("Archive.tar.gz") } else { path.with_file_name(format!("{name}.tar.gz")) };
-                if to.exists() { self.status = "That archive already exists.".into(); ui.close_menu(); }
-                else {
-                    let mut args = vec!["-czf".into(), s(&to), "-C".into(), s(&here), "--".into()];
-                    args.extend(targets.iter().filter_map(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()));
-                    a = Some(Act::Run("tar", args));
+            ui.menu_button("Compress to", |ui| {
+                for suffix in [".zip", ".tar.gz", ".tar.xz", ".tar.zst"] {
+                    if ui.button(suffix).clicked() { a = Some(Act::Compress(targets.clone(), suffix)); }
                 }
-            }
+            });
             ui.separator();
             if ui.button(if many { format!("Move {} items to trash", targets.len()) } else { "Move to trash".into() }).clicked() { a = Some(Act::Run("gio", trash(&targets))); }
             if let Some(a) = a { out.push(a); ui.close_menu(); }
@@ -416,19 +467,13 @@ impl eframe::App for App {
         while let Ok((p, img)) = self.res.try_recv() {
             if let Some(img) = img { let t = ctx.load_texture(s(&p), img, Default::default()); self.thumbs.insert(p, Some(t)); }
         }
-        while let Ok(done) = self.jobs.1.try_recv() {
-            self.extracting -= 1;
-            self.reload();
-            match done {
-                Ok(p) => {
-                    self.notify(format!("Extracted '{}'", p.file_name().unwrap_or_default().to_string_lossy()));
-                    if self.pick.is_none() && p.parent() == Some(self.path().as_path()) { self.reveal(&[p]); }
-                }
-                Err(e) => { self.toast = None; self.status = e; }
-            }
+        while let Ok((verb, done)) = self.jobs.1.try_recv() {
+            self.busy -= 1;
+            match done { Ok(p) => self.made.push((verb, p)), Err(e) => self.job_error = Some(e) }
+            if self.busy == 0 { self.finish_jobs(); }
         }
-        if self.extracting > 0 {
-            if self.toast.is_none() { self.notify("Extracting…".into()); }
+        if self.busy > 0 {
+            if self.toast.is_none() { self.notify(self.working.into()); }
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
         if self.polled.elapsed().as_secs() >= 5 { self.drives = sys::drives(); self.usb = sys::usb(); self.polled = Instant::now(); }
@@ -441,7 +486,9 @@ impl eframe::App for App {
         let free = !self.settings && self.dialog.is_none() && self.confirm.is_none();
         if free && back || (free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Backspace))) { out.push(Act::Back); }
         if free && forward { out.push(Act::Forward); }
-        if self.pick.is_some() && free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) { std::process::exit(0); }
+        if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::L)) { self.path_edit = Some(s(&here)); self.path_focus = true; }
+        // Esc in the path box only closes the box, not the whole dialog.
+        if self.pick.is_some() && self.path_edit.is_none() && free && !ctx.wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) { std::process::exit(0); }
         if up { if let Some(p) = here.parent() { out.push(Act::Go(p.into())); } }
         if free && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::N)) {
             let k = if ctx.input(|i| i.modifiers.shift) { Ask::Folder } else { Ask::File };
@@ -549,26 +596,47 @@ impl eframe::App for App {
             });
             });
             ui.painter().rect_filled(mid, 10.0, RAISED);
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(10.0, 2.0))).layout(lay.with_main_align(egui::Align::Center).with_main_justify(false)), |ui| {
-                ui.set_clip_rect(mid);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let mut parts: Vec<&Path> = here.ancestors().collect();
-                parts.reverse();
-                let keep = ((mid.width() / 120.0) as usize).max(1);
-                let skip = parts.len().saturating_sub(keep);
-                {
-                    let (cr, cresp) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::click());
-                    if cresp.hovered() { ui.painter().rect_filled(cr, 7.0, Color32::from_white_alpha(25)); }
-                    icon(ui, "copy", cr.center(), 16.0, MUTED);
-                    if cresp.on_hover_text("Copy path to clipboard").clicked() { ui.ctx().copy_text(s(&here)); }
-                }
-                ui.add_space(8.0);
-                for p in parts.into_iter().skip(skip) {
-                    let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("/".into());
-                    if ui.add(egui::Button::new(RichText::new(n).color(if p == here { Color32::WHITE } else { MUTED })).frame(false)).clicked() { out.push(Act::Go(p.into())); }
-                    if p != here { ui.label(RichText::new("›").color(MUTED)); }
-                }
-            });
+            if let Some(text) = &mut self.path_edit {
+                let focus = std::mem::take(&mut self.path_focus);
+                let mut close = false;
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(12.0, 2.0))).layout(lay), |ui| {
+                    let mut edit = egui::TextEdit::singleline(text).id_salt("path").frame(false).desired_width(f32::INFINITY).show(ui);
+                    if focus {
+                        // Everything starts selected, so pasting replaces it.
+                        edit.response.request_focus();
+                        let (start, end) = (egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(start, end)));
+                        edit.state.store(ui.ctx(), edit.response.id);
+                    } else if edit.response.lost_focus() {
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) { out.push(Act::Typed(text.clone())); } else { close = true; }
+                    }
+                });
+                if close { self.path_edit = None; self.status.clear(); }
+            } else {
+                // Added before the folder names, so clicks on those still reach them.
+                let empty = ui.interact(mid, egui::Id::new("path_empty"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::Text);
+                if empty.clicked() { self.path_edit = Some(s(&here)); self.path_focus = true; }
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(mid.shrink2(vec2(10.0, 2.0))).layout(lay.with_main_align(egui::Align::Center).with_main_justify(false)), |ui| {
+                    ui.set_clip_rect(mid);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let mut parts: Vec<&Path> = here.ancestors().collect();
+                    parts.reverse();
+                    let keep = ((mid.width() / 120.0) as usize).max(1);
+                    let skip = parts.len().saturating_sub(keep);
+                    {
+                        let (cr, cresp) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::click());
+                        if cresp.hovered() { ui.painter().rect_filled(cr, 7.0, Color32::from_white_alpha(25)); }
+                        icon(ui, "copy", cr.center(), 16.0, MUTED);
+                        if cresp.on_hover_text("Copy path to clipboard").clicked() { ui.ctx().copy_text(s(&here)); }
+                    }
+                    ui.add_space(8.0);
+                    for p in parts.into_iter().skip(skip) {
+                        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or("/".into());
+                        if ui.add(egui::Button::new(RichText::new(n).color(if p == here { Color32::WHITE } else { MUTED })).frame(false)).clicked() { out.push(Act::Go(p.into())); }
+                        if p != here { ui.label(RichText::new("›").color(MUTED)); }
+                    }
+                });
+            }
             ui.painter().rect_filled(search, 10.0, RAISED);
             icon(ui, "search", egui::pos2(search.left() + 18.0, search.center().y), 16.0, MUTED);
             ui.allocate_new_ui(egui::UiBuilder::new().max_rect(egui::Rect::from_min_max(search.min + vec2(34.0, 0.0), search.max - vec2(8.0, 0.0))).layout(lay), |ui| {
@@ -731,6 +799,9 @@ impl eframe::App for App {
             }
         }
 
+        let here = self.path();
+        if let Some(u) = &mut self.update { u.show(ctx, &here); }
+
         if let Some(tt) = self.toast.clone() {
             let life = 8.0_f32;
             let el = tt.at.elapsed().as_secs_f32();
@@ -848,7 +919,7 @@ fn main() -> eframe::Result {
     }
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
-    if first.as_deref() == Some("--extract".as_ref()) { extract::cli(args); }
+    if let Some(job @ ("--extract" | "--compress")) = first.as_deref().and_then(|a| a.to_str()) { archive::cli(job == "--extract", args); }
     if first.as_deref() == Some("--portal".as_ref()) {
         if let Err(e) = portal::serve() { eprintln!("phoenix-explorer portal: {e}"); std::process::exit(1); }
     }
@@ -868,7 +939,7 @@ fn main() -> eframe::Result {
     eframe::run_native(&title, options, Box::new(|cc| {
         let ctx = &cc.egui_ctx;
         style(ctx);
-        let app: Box<dyn eframe::App> = match view { Some(p) if play => Box::new(player::Player::new(ctx, p)?), Some(p) => Box::new(viewer::Viewer::new(ctx, p)), None => { let mut a = App::new(ctx, start); a.pick = pick; a.reveal(&reveal); a.reload(); Box::new(a) } };
+        let app: Box<dyn eframe::App> = match view { Some(p) if play => Box::new(player::Player::new(ctx, p)?), Some(p) => Box::new(viewer::Viewer::new(ctx, p)), None => { let mut a = App::new(ctx, start); if pick.is_none() { a.update = Some(update::Update::check(ctx.clone())); } a.pick = pick; a.reveal(&reveal); a.reload(); Box::new(a) } };
         Ok(app)
     }))
 }
