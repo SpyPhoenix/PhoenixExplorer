@@ -2,7 +2,7 @@
 set -e
 cd "$(dirname "$0")"
 cargo build --release
-install -Dm755 target/release/phoenix-explorer "$HOME/.local/bin/phoenix-explorer"
+install -Dm755 "${CARGO_TARGET_DIR:-target}/release/phoenix-explorer" "$HOME/.local/bin/phoenix-explorer"
 install -Dm644 assets/PhoenixExplorerLogo.png "$HOME/.local/share/icons/hicolor/512x512/apps/phoenix-explorer.png"
 mkdir -p "$HOME/.local/share/applications"
 # Same desktop file as the one shipped in the repo, pointed at the local install.
@@ -13,8 +13,18 @@ bin="$HOME/.local/bin/phoenix-explorer"
 name=org.freedesktop.impl.portal.desktop.phoenix
 mkdir -p "$HOME/.local/share/dbus-1/services"
 printf '[D-BUS Service]\nName=%s\nExec=%s --portal\n' "$name" "$bin" > "$HOME/.local/share/dbus-1/services/$name.service"
-echo "sudo is needed to register the portal in /usr/share:"
-printf '[portal]\nDBusName=%s\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n' "$name" | sudo install -Dm644 /dev/stdin /usr/share/xdg-desktop-portal/portals/phoenix.portal
+# Root is only needed when this file is missing or has changed. Without a terminal (updating from the app), ask graphically.
+portal=/usr/share/xdg-desktop-portal/portals/phoenix.portal
+want=$(printf '[portal]\nDBusName=%s\nInterfaces=org.freedesktop.impl.portal.FileChooser;' "$name")
+if [ "$(cat "$portal" 2>/dev/null)" != "$want" ]; then
+  tmp=$(mktemp)
+  printf '%s\n' "$want" > "$tmp"
+  root=sudo
+  [ -t 0 ] || root=pkexec
+  echo "Root is needed to register the file dialog in /usr/share."
+  $root install -Dm644 "$tmp" "$portal"
+  rm -f "$tmp"
+fi
 
 desk=$(printf '%s' "${XDG_CURRENT_DESKTOP:-}" | cut -d: -f1 | tr '[:upper:]' '[:lower:]')
 dir="${XDG_CONFIG_HOME:-$HOME/.config}/xdg-desktop-portal"
